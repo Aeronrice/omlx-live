@@ -1,0 +1,33 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          swift --version
+          python3 --version
+      - name: Test the local-only collector
+        run: python3 -I -B Tests/test_collector.py
+      - name: Test monitoring and render synthetic views
+        run: swift test
+      - name: Build, inspect and verify the signed archive
+        run: |
+          ./script/build_and_run.sh --package
+          cd outputs/v1.0.0
+          shasum -a 256 -c SHA256SUMS.txt

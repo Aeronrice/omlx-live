@@ -1,0 +1,69 @@
+import Foundation
+
+package enum Metric: String, CaseIterable, Identifiable, Sendable {
+    case decode = "Decode"
+    case prefill = "Prefill"
+    case draft = "Draft"
+    package var id: Self { self }
+    package var title: String {
+        switch self {
+        case .decode: "解码速度"
+        case .prefill: "预填充速度"
+        case .draft: "草稿接受率"
+        }
+    }
+
+    package func window(_ engine: Engine) -> Double? {
+        switch self {
+        case .decode: engine.decode?.windowTps
+        case .prefill: engine.prefill?.windowTps
+        case .draft: engine.draftAcceptance?.windowRate
+        }
+    }
+
+    package func cumulative(_ engine: Engine) -> Double? {
+        switch self {
+        case .decode: (engine.decode?.outputTokens ?? 0) > 0 ? engine.decode?.tokensPerSecond : nil
+        case .prefill: (engine.prefill?.inputTokens ?? 0) > 0 ? engine.prefill?.tokensPerSecond : nil
+        case .draft: (engine.draftAcceptance?.draftedTokens ?? 0) > 0 ? engine.draftAcceptance?.cumulativeRate : nil
+        }
+    }
+
+    package func batch(_ engine: Engine) -> Double? {
+        switch self {
+        case .decode: engine.decode?.batchSpeed
+        case .prefill: engine.prefill?.batchSpeed
+        case .draft: engine.draftAcceptance?.lastBatch?.rate
+        }
+    }
+}
+
+package struct Sample: Sendable {
+    package let time: Double
+    package let values: [Metric: Double]
+}
+
+package struct History: Sendable {
+    package private(set) var series: [String: [Sample]] = [:]
+    private var totals: [String: [Int]] = [:]
+    package init() {}
+
+    package mutating func record(_ frame: Snapshot) {
+        let alive = Set(frame.engines.map(\.id))
+        series = series.filter { alive.contains($0.key) }
+        totals = totals.filter { alive.contains($0.key) }
+        for e in frame.engines where !e.unavailable {
+            let counts = [e.decode?.outputTokens ?? 0, e.prefill?.inputTokens ?? 0, e.draftAcceptance?.draftedTokens ?? 0]
+            var points = series[e.id] ?? []
+            if let old = totals[e.id], zip(counts, old).contains(where: { $0 < $1 }) {
+                points = []
+            }
+            totals[e.id] = counts
+            points.removeAll { $0.time < frame.timestamp - 60 || $0.time >= frame.timestamp }
+            var values: [Metric: Double] = [:]
+            for metric in Metric.allCases { values[metric] = metric.window(e) }
+            points.append(Sample(time: frame.timestamp, values: values))
+            series[e.id] = Array(points.suffix(128))
+        }
+    }
+}

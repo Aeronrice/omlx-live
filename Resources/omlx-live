@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""
+omlx-live — oMLX 运行中模型的实时监控（Draft 接受率 / Decode TPS / Prefill TPS）。
+
+数据来源：
+  * oMLX  : http://127.0.0.1:<server.port>/v1/models/status（读取 ~/.omlx/settings.json）
+  * Splash: 每个运行引擎的 /status（自动通过进程发现端口与 SPLASH_API_KEY）
+
+用法：
+  omlx-live                实时刷新（终端 TUI，Ctrl+C 退出）
+  omlx-live -i 0.5         0.5 秒刷新
+  omlx-live --once         打印一次快照
+  omlx-live --json         输出一次 JSON 快照（配合 --watch 持续每行一条）
+  omlx-live --watch        非终端环境下也持续刷新（纯文本模式）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+from collections import deque
+from pathlib import Path
+
+HOME = Path.home()
+OMLX_SETTINGS = HOME / ".omlx" / "settings.json"
+OMLX_MODEL_SETTINGS = HOME / ".omlx" / "model_settings.json"
+
+SPARK = "▁▂▃▄▅▆▇█"
+NO_COLOR = False
+COLOR = sys.stdout.isatty()
+
+# --------------------------------------------------------------------------- #
+# 实时等级（按当前实时参数打分：越高越好，低则降档）
+#   S+ >= 88 | S >= 74 | A >= 58 | B >= 40 | C < 40
+#   权重: Draft 接受/AL 20% · Decode TPS 35% · Prefill TPS 35% · TTFT 10%
+# --------------------------------------------------------------------------- #
+
+LIVE_TIER_COLORS = {"S+": "35;1", "S": "32;1", "A": "36", "B": "33", "C": "31", "—": "2"}
+LIVE_TIER_THRESHOLDS = (("S+", 88.0), ("S", 74.0), ("A", 58.0), ("B", 40.0), ("C", 0.0))
+
+LIVE_GRADE_WEIGHTS = {"draft": 0.20, "decode": 0.35, "prefill": 0.35, "ttft": 0.10}
+
+# 分段线性打分表：x 为实测值，y 为 0~100 分
+ACCEPT_POINTS = [(0, 0), (10, 8), (20, 22), (30, 42), (40, 65), (50, 86), (60, 100)]
+ACCEPT_LEN_POINTS = [(1, 0), (1.5, 5), (2, 15), (2.5, 28), (3, 42), (3.5, 56), (4, 70), (4.5, 82), (5, 92), (6, 100)]
+DECODE_POINTS = [(0, 0), (20, 10), (50, 30), (80, 50), (120, 72), (160, 88), (220, 100)]
+PREFILL_POINTS = [(0, 0), (300, 15), (800, 35), (1500, 55), (2200, 72), (3000, 88), (4000, 100)]
+TTFT_MS_POINTS = [(100, 100), (300, 92), (600, 78), (1000, 62), (1500, 42), (2500, 15), (4000, 0)]
+
+
+def _interp(x, points) -> float | None:
+    if x is None:
+        return None
+    if x <= points[0][0]:
+        return float(points[0][1])
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            if x1 == x0:
+                return float(y1)
+            return y0 + (x - x0) / (x1 - x0) * (y1 - y0)
+    return float(points[-1][1])
+
+
+def _live_tier(score: float) -> str:
+    for tier, threshold in LIVE_TIER_THRESHOLDS:
+        if score >= threshold:
+            return tier
+    return "C"
+
+
+def compute_live_grade(snap: dict | None) -> dict | None:
+    """根据当前实时参数计算综合等级。优先用滑动窗口值，窗口样本不足时回落累计值。"""
+    if not snap:
+        return None
+
+    # 还没有任何采样数据
+    if (snap["decode"]["output_tokens"] or 0) <= 0 and (snap["prefill"]["input_tokens"] or 0) <= 0:
+        return {
+            "tier": "—",
+            "score": None,
+            "components": {},
+            "basis": "待采样",
+            "summary": "等待首个请求（暂无实时参数）",
+        }
+
+    win = snap.get("window") or {}
+    used_window = False
+
+    # 1) Draft：接受率 p（60%）+ 接受长度 AL（40%）
+    p = None
+    if (win.get("drafted") or 0) >= 16 and win.get("draft_acceptance_rate") is not None:
+        p = win["draft_acceptance_rate"]
+        used_window = True
+    elif snap["acceptance"]["drafted"] > 0:
+        p = snap["acceptance"]["rate"]
+
+    al = None
+    if (win.get("decode_tokens") or 0) >= 8 and win.get("tok_per_cycle") is not None:
+        al = win["tok_per_cycle"]
+        used_window = True
+    elif snap["decode"].get("tok_per_cycle") is not None and (snap["decode"].get("output_tokens") or 0) > 0:
+        al = snap["decode"]["tok_per_cycle"]
+
+    draft_parts = []
+    if p is not None:
+        draft_parts.append((0.6, _interp(p * 100.0, ACCEPT_POINTS)))
+    if al is not None:
+        draft_parts.append((0.4, _interp(al, ACCEPT_LEN_POINTS)))
+
+    # 2) Decode TPS
+    decode_tps = None
+    if (win.get("decode_tokens") or 0) >= 8 and win.get("decode_tps") is not None:
+        decode_tps = win["decode_tps"]
+        used_window = True
+    elif (snap["decode"].get("output_tokens") or 0) > 0:
+        decode_tps = snap["decode"].get("tokens_per_second")
+
+    # 3) Prefill TPS
+    prefill_tps = None
+    if (win.get("prefill_tokens") or 0) >= 128 and win.get("prefill_tps") is not None:
+        prefill_tps = win["prefill_tps"]
+        used_window = True
+    elif (snap["prefill"].get("input_tokens") or 0) > 0:
+        prefill_tps = snap["prefill"].get("tokens_per_second")
+
+    # 4) TTFT p50
+    ttft_ms = None
+    ttft = snap.get("ttft_ms") or {}
+    if (ttft.get("samples") or 0) > 0 and ttft.get("p50") is not None:
+        ttft_ms = ttft.get("p50")
+
+    comps: dict[str, float] = {}
+    if draft_parts:
+        total_w = sum(w for w, _ in draft_parts)
+        comps["draft"] = sum(w * s for w, s in draft_parts) / total_w
+    if decode_tps is not None:
+        comps["decode"] = _interp(decode_tps, DECODE_POINTS)
+    if prefill_tps is not None and (snap["prefill"].get("input_tokens") or 0) >= 64:
+        comps["prefill"] = _interp(prefill_tps, PREFILL_POINTS)
+    if ttft_ms is not None:
+        comps["ttft"] = _interp(ttft_ms, TTFT_MS_POINTS)
+
+    if not comps:
+        return {
+            "tier": "—",
+            "score": None,
+            "components": {},
+            "basis": "待采样",
+            "summary": "等待首个请求（暂无实时参数）",
+        }
+
+    avail = [(LIVE_GRADE_WEIGHTS[k], v) for k, v in comps.items() if k in LIVE_GRADE_WEIGHTS]
+    weight_sum = sum(w for w, _ in avail)
+    score = sum(w * v for w, v in avail) / weight_sum if weight_sum else 0.0
+    tier = _live_tier(score)
+    return {
+        "tier": tier,
+        "score": round(score, 1),
+        "components": {k: round(v, 1) for k, v in comps.items()},
+        "basis": "窗口" if used_window else "累计",
+        "inputs": {
+            "acceptance_rate": p,
+            "acceptance_length": al,
+            "decode_tps": decode_tps,
+            "prefill_tps": prefill_tps,
+            "ttft_ms": ttft_ms,
+        },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 基础工具
+# --------------------------------------------------------------------------- #
+
+def c(text, code: str) -> str:
+    if NO_COLOR or not COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def bold(s: str) -> str:
+    return c(s, "1")
+
+
+def dim(s: str) -> str:
+    return c(s, "2")
+
+
+def green(s: str) -> str:
+    return c(s, "32")
+
+
+def yellow(s: str) -> str:
+    return c(s, "33")
+
+
+def red(s: str) -> str:
+    return c(s, "31")
+
+
+def cyan(s: str) -> str:
+    return c(s, "36")
+
+
+def tier_badge(tier: str) -> str:
+    return c(f"[{tier}]", LIVE_TIER_COLORS.get(tier, "2"))
+
+
+class LocalOnly(urllib.request.HTTPRedirectHandler):
+    """Never forward a local request or its headers through a redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
+
+
+def http_json(url: str, key: str | None = None, timeout: float = 2.0):
+    address = urlsplit(url)
+    if (address.scheme != "http" or address.hostname not in {"127.0.0.1", "::1"}
+            or address.username is not None or address.password is not None):
+        raise ValueError("Only local oMLX endpoints are supported")
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+        headers["x-api-key"] = key
+    req = urllib.request.Request(url, headers=headers)
+    with LOCAL_HTTP.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def safe_error(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, ValueError):
+        return "Invalid local endpoint or response"
+    return "Local status unavailable"
+
+
+def fmt_int(n) -> str:
+    try:
+        return f"{int(round(float(n))):,}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def fmt_pct(v, digits: int = 1) -> str:
+    if v is None:
+        return "—"
+    return f"{v * 100:.{digits}f}%"
+
+
+def fmt_tps(v, digits: int = 1) -> str:
+    if v is None:
+        return "—"
+    return f"{v:,.{digits}f}"
+
+
+def fmt_ms(ms, digits: int = 0) -> str:
+    if ms is None:
+        return "—"
+    if ms >= 1000:
+        return f"{ms / 1000:.2f}s"
+    return f"{ms:.{digits}f}ms"
+
+
+def fmt_gb(n) -> str:
+    if n is None:
+        return "—"
+    return f"{n / (1024 ** 3):.1f}GB"
+
+
+def sparkline(values, lo=None, hi=None) -> str:
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return dim("（暂无数据）")
+    if lo is None:
+        lo = min(vals)
+    if hi is None:
+        hi = max(vals)
+    if hi <= lo:
+        hi = lo + 1e-9
+    out = []
+    for v in values:
+        if v is None:
+            out.append(" ")
+            continue
+        pos = int(round((v - lo) / (hi - lo) * (len(SPARK) - 1)))
+        pos = max(0, min(len(SPARK) - 1, pos))
+        out.append(SPARK[pos])
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# 配置与发现
+# --------------------------------------------------------------------------- #
+
+def read_omlx_config() -> tuple[str, str | None]:
+    """Return (base_url, api_key) for the local oMLX server."""
+    host, port, key = "127.0.0.1", 8000, None
+    try:
+        data = json.loads(OMLX_SETTINGS.read_text(encoding="utf-8"))
+        srv = data.get("server") or {}
+        h = str(srv.get("host") or "127.0.0.1").lower()
+        if h in ("::1", "[::1]"):
+            host = "[::1]"
+        elif h not in ("0.0.0.0", "::", "[::]", "localhost", "127.0.0.1"):
+            return "", None
+        port = int(srv.get("port") or 8000)
+        if not 1 <= port <= 65535:
+            return "", None
+        key = (data.get("auth") or {}).get("api_key") or None
+    except Exception:
+        pass
+    return f"http://{host}:{port}", key
+
+
+def read_model_settings() -> dict:
+    try:
+        data = json.loads(OMLX_MODEL_SETTINGS.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "models" in data and isinstance(data["models"], dict):
+            return data["models"]
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def proc_lines() -> list[tuple[int, str]]:
+    try:
+        out = subprocess.run(
+            ["/bin/ps", "-U", str(os.getuid()), "-ww", "-o", "pid=,command="],
+            capture_output=True, text=True, errors="replace", timeout=3,
+        ).stdout
+    except Exception:
+        return []
+    result = []
+    for line in out.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.*)", line)
+        if m:
+            result.append((int(m.group(1)), m.group(2)))
+    return result
+
+
+def proc_env_key(pid: int) -> str | None:
+    try:
+        out = subprocess.run(
+            ["/bin/ps", "eww", "-p", str(pid)],
+            capture_output=True, text=True, errors="replace", timeout=3,
+        ).stdout
+    except Exception:
+        return None
+    m = re.search(r"SPLASH_API_KEY=(\S+)", out)
+    return m.group(1) if m else None
+
+
+def discover_splash_engines(loaded_ids: list[str], model_settings: dict) -> list[dict]:
+    """Find live Splash launcher processes and fetch their /status."""
+    engines = []
+    lines = proc_lines()
+
+    # 映射 splash 进程上的 --model omlx/<id>-<hash> 到 omlx 模型 id
+    def match_model_id(splash_model: str) -> str:
+        name = splash_model[len("omlx/"):] if splash_model.startswith("omlx/") else splash_model
+        for mid in loaded_ids:
+            if name == mid or name.startswith(mid + "-"):
+                return mid
+        # 去掉尾部 -<8位十六进制>
+        return re.sub(r"-[0-9a-f]{8}$", "", splash_model)
+
+    # 从 splash serve 命令行里解析 draft 模型（作为 model_settings 的后备）
+    draft_by_splash_model: dict[str, str] = {}
+    for pid, cmd in lines:
+        if "server.server" in cmd or " splash serve " in cmd or cmd.startswith("splash serve "):
+            mm = re.search(r"--model[=\s]+(\S+)", cmd)
+            dm = re.search(r"--draft-model[=\s]+(\S+)", cmd)
+            if mm and dm:
+                draft_by_splash_model.setdefault(mm.group(1), dm.group(1))
+
+    seen_ports = set()
+    for pid, cmd in lines:
+        if "server.server" not in cmd or "--serve-record" not in cmd:
+            continue
+        if "--port" not in cmd or "--model" not in cmd:
+            continue
+        pm = re.search(r"--port[=\s]+(\d+)", cmd)
+        mm = re.search(r"--model[=\s]+(\S+)", cmd)
+        if not pm or not mm:
+            continue
+        port = int(pm.group(1))
+        if port in seen_ports:
+            continue
+        splash_model = mm.group(1)
+        if not splash_model.startswith("omlx/"):
+            continue  # 只关心由 oMLX 拉起的引擎
+
+        key = proc_env_key(pid)
+        try:
+            status = http_json(f"http://127.0.0.1:{port}/status", key, timeout=2.0)
+        except Exception as exc:  # noqa: BLE001
+            engines.append({
+                "pid": pid, "port": port, "error": safe_error(exc),
+                "model": match_model_id(splash_model),
+                "splash_model": splash_model,
+            })
+            seen_ports.add(port)
+            continue
+
+        inst = status.get("instance") or {}
+        if inst.get("pid") not in (None, pid) and inst.get("port") not in (None, port):
+            # 端口对不上进程，可能是旧进程残留记录
+            continue
+
+        model_id = match_model_id(inst.get("model") or splash_model)
+        ms = model_settings.get(model_id) or {}
+        draft_path = ms.get("dflash_draft_model") or draft_by_splash_model.get(
+            inst.get("model") or splash_model
+        )
+        engines.append({
+            "pid": pid,
+            "port": port,
+            "model": model_id,
+            "splash_model": inst.get("model") or splash_model,
+            "draft_model": Path(draft_path).name if draft_path else None,
+            "status": status,
+        })
+        seen_ports.add(port)
+
+    return engines
+
+
+def omlx_loaded_models(base_url: str, key: str | None) -> dict:
+    """Query oMLX for loaded models. Returns {'ok': bool, 'loaded': [...], 'error': ...}."""
+    try:
+        data = http_json(f"{base_url}/v1/models/status", key, timeout=2.0)
+        models = data.get("models") or []
+        loaded = [m for m in models if m.get("loaded")]
+        return {
+            "ok": True,
+            "loaded": loaded,
+            "loaded_ids": [m.get("id") for m in loaded],
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "loaded": [], "loaded_ids": [], "error": safe_error(exc)}
+
+
+# --------------------------------------------------------------------------- #
+# 指标提取与窗口速率
+# --------------------------------------------------------------------------- #
+
+def extract_snapshot(status: dict) -> dict:
+    m = status.get("metrics") or {}
+    sched = status.get("scheduler") or {}
+    cur_pre = m.get("current_prefill_batch") or {}
+    cur_dec = m.get("current_decode_batch") or {}
+    active = status.get("active_requests") or []
+
+    drafted = m.get("drafted_tokens") or 0
+    accepted = m.get("accepted_draft_tokens") or 0
+    decode_batches = sched.get("decode_batches") or 0
+
+    counters = {
+        "drafted": drafted,
+        "accepted": accepted,
+        "prefill_tok": m.get("prefill_input_tokens") or 0,
+        "prefill_ms": m.get("prefill_wall_ms") or 0.0,
+        "decode_tok": m.get("decode_output_tokens") or 0,
+        "decode_ms": m.get("decode_wall_ms") or 0.0,
+        "decode_cycles": decode_batches,
+    }
+
+    mem = status.get("memory_actual") or {}
+    gov = status.get("memory_governor") or {}
+    reqs = status.get("requests") or {}
+    cache = status.get("cache") or {}
+
+    return {
+        "ts": time.time(),
+        "counters": counters,
+        "ready": bool(status.get("ready")),
+        "context": status.get("maximum_context_tokens"),
+        "scheduler": {
+            "prefilling": sched.get("prefilling") or 0,
+            "decoding": sched.get("decoding") or 0,
+            "queued": sched.get("queued") or 0,
+            "waiting_resources": sched.get("waiting_resources") or 0,
+            "prefill_units": sched.get("prefill_units") or 0,
+            "decode_batches": decode_batches,
+        },
+        "requests": {
+            "submitted": reqs.get("submitted") or 0,
+            "completed": reqs.get("completed") or 0,
+            "failed": reqs.get("failed") or 0,
+        },
+        "active_requests": [
+            {
+                "id": r.get("id"),
+                "phase": r.get("phase"),
+                "prompt_tokens": r.get("prompt_tokens"),
+                "prompt_processed": r.get("prompt_processed"),
+                "generated_tokens": r.get("generated_tokens"),
+                "max_new_tokens": r.get("max_new_tokens"),
+                "age_ms": r.get("age_ms"),
+            }
+            for r in active
+        ],
+        "acceptance": {
+            "rate": m.get("draft_acceptance_rate"),
+            "drafted": drafted,
+            "accepted": accepted,
+        },
+        "prefill": {
+            "tokens_per_second": m.get("prefill_tokens_per_second"),
+            "input_tokens": counters["prefill_tok"],
+            "wall_ms": counters["prefill_ms"],
+            "current": {
+                "valid": bool(cur_pre.get("valid")),
+                "input_tokens": cur_pre.get("input_tokens") or 0,
+                "wall_ms": cur_pre.get("wall_ms"),
+                "tokens_per_second": cur_pre.get("tokens_per_second"),
+                "width": cur_pre.get("width"),
+            },
+        },
+        "decode": {
+            "tokens_per_second": m.get("decode_tokens_per_second"),
+            "output_tokens": counters["decode_tok"],
+            "wall_ms": counters["decode_ms"],
+            "cycle_ms": m.get("decode_cycle_ms"),
+            "tok_per_cycle": (counters["decode_tok"] / decode_batches) if decode_batches else None,
+            "drafted_per_cycle": (drafted / decode_batches) if decode_batches else None,
+            "accepted_per_cycle": (accepted / decode_batches) if decode_batches else None,
+            "accepted_share_of_output": (accepted / counters["decode_tok"])
+            if counters["decode_tok"] else None,
+            "current": {
+                "valid": bool(cur_dec.get("valid")),
+                "output_tokens": cur_dec.get("output_tokens") or 0,
+                "drafted_tokens": cur_dec.get("drafted_tokens") or 0,
+                "accepted_draft_tokens": cur_dec.get("accepted_draft_tokens") or 0,
+                "wall_ms": cur_dec.get("wall_ms"),
+                "tokens_per_second": cur_dec.get("tokens_per_second"),
+                "width": cur_dec.get("width"),
+            },
+        },
+        "ttft_ms": m.get("ttft_ms") or {},
+        "itl_ms": m.get("itl_ms") or {},
+        "cache": {
+            "token_hit_rate": cache.get("token_hit_rate"),
+            "hit_rate": cache.get("hit_rate"),
+            "reused_tokens": cache.get("reused_tokens"),
+            "prompt_tokens": cache.get("prompt_tokens"),
+        },
+        "memory": {
+            "current_bytes": mem.get("current_bytes"),
+            "peak_bytes": mem.get("peak_bytes"),
+            "limit_bytes": gov.get("limit_bytes"),
+        },
+    }
+
+
+class EngineTracker:
+    """保存单个引擎的历史采样，计算滑动窗口增量指标。"""
+
+    MAX_SAMPLES = 240
+    MAX_SPARK = 36
+
+    def __init__(self, key: str):
+        self.key = key
+        self.samples: deque[dict] = deque(maxlen=self.MAX_SAMPLES)
+        self.accept_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+        self.decode_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+        self.prefill_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+
+    def update(self, snap: dict, window_s: float) -> dict:
+        cur_counters = snap["counters"]
+        prev = self.samples[-1] if self.samples else None
+        if prev is not None:
+            pc = prev["counters"]
+            # 引擎重启导致累计值回退 -> 清空历史
+            if any(cur_counters[k] < pc[k] for k in cur_counters):
+                self.samples.clear()
+                self.accept_hist.clear()
+                self.decode_hist.clear()
+                self.prefill_hist.clear()
+        now = snap["ts"]
+        self.samples.append(snap)
+
+        # 选择时间最接近 now - window_s 的基准采样
+        base = None
+        cutoff = now - window_s
+        for s in self.samples:
+            if s["ts"] >= cutoff:
+                base = s
+                break
+        win = None
+        if base is not None and base is not self.samples[-1]:
+            bc = base["counters"]
+            d_draft = cur_counters["drafted"] - bc["drafted"]
+            d_acc = cur_counters["accepted"] - bc["accepted"]
+            d_pre_tok = cur_counters["prefill_tok"] - bc["prefill_tok"]
+            d_pre_ms = cur_counters["prefill_ms"] - bc["prefill_ms"]
+            d_dec_tok = cur_counters["decode_tok"] - bc["decode_tok"]
+            d_dec_ms = cur_counters["decode_ms"] - bc["decode_ms"]
+            d_cycles = cur_counters["decode_cycles"] - bc["decode_cycles"]
+            win = {
+                "seconds": now - base["ts"],
+                "drafted": d_draft,
+                "accepted": d_acc,
+                "drafted_per_cycle": (d_draft / d_cycles) if d_cycles > 0 else None,
+                "draft_acceptance_rate": (d_acc / d_draft) if d_draft > 0 else None,
+                "prefill_tps": (d_pre_tok / (d_pre_ms / 1000.0))
+                if d_pre_ms > 0 and d_pre_tok > 0 else None,
+                "prefill_tokens": d_pre_tok,
+                "decode_tps": (d_dec_tok / (d_dec_ms / 1000.0))
+                if d_dec_ms > 0 and d_dec_tok > 0 else None,
+                "decode_tokens": d_dec_tok,
+                "tok_per_cycle": (d_dec_tok / d_cycles) if d_cycles > 0 else None,
+            }
+            if d_draft > 0 and win["draft_acceptance_rate"] is not None:
+                self.accept_hist.append(win["draft_acceptance_rate"])
+            elif snap["scheduler"]["decoding"] == 0 and d_dec_tok == 0:
+                # 空闲时保留上一次窗口值，不污染历史
+                pass
+            if win["decode_tps"] is not None:
+                self.decode_hist.append(win["decode_tps"])
+            if win["prefill_tps"] is not None:
+                self.prefill_hist.append(win["prefill_tps"])
+
+        snap["window"] = win
+        return snap
+
+
+# --------------------------------------------------------------------------- #
+# 渲染
+# --------------------------------------------------------------------------- #
+
+def render_engine(eng: dict, now: float) -> list[str]:
+    lines: list[str] = []
+    model = eng.get("model") or "unknown"
+    port = eng.get("port")
+    if eng.get("error"):
+        lines.append(
+            f"{red('■')} {bold(model)}  "
+            f"{dim('Splash :' + str(port))}  {red('无法读取 /status')}: {eng['error']}"
+        )
+        return lines
+
+    st = eng["snap"]
+    acc_rate = st["acceptance"]["rate"]
+    accepted_color = green if acc_rate is not None and acc_rate >= 0.35 else (
+        yellow if acc_rate is not None and acc_rate >= 0.2 else red
+    )
+    dot = green("● ready") if st["ready"] else red("○ not ready")
+    header = (
+        f"{bold(cyan('■ ' + model))}  "
+        f"{dim('Splash :' + str(port))}  {dot}  "
+        f"{dim('上下文')} {fmt_int(st['context'])}"
+    )
+    lines.append(header)
+    lines.append(
+        f"  {dim('Draft 模型')}  {eng.get('draft_model') or dim('(未配置)')}"
+    )
+
+    # ---- Draft 接受率 ----
+    acc = st["acceptance"]
+    cur_dec = st["decode"]["current"]
+    cum_ratio = acc["rate"]
+    if acc["drafted"] > 0:
+        cum_txt = f"{accepted_color(fmt_pct(cum_ratio))} ({fmt_int(acc['accepted'])} / {fmt_int(acc['drafted'])})"
+    else:
+        cum_txt = "—"
+    win = st.get("window")
+    win_txt = "—"
+    if win is not None and win.get("drafted", 0) > 0:
+        win_txt = f"{fmt_pct(win['draft_acceptance_rate'])} ({fmt_int(win['accepted'])} / {fmt_int(win['drafted'])})"
+    if cur_dec.get("valid") and cur_dec.get("drafted_tokens", 0) > 0:
+        cur_txt = (
+            f"{cur_dec['accepted_draft_tokens']}/{cur_dec['drafted_tokens']} "
+            f"({fmt_pct(cur_dec['accepted_draft_tokens'] / cur_dec['drafted_tokens'], 0)})"
+        )
+    else:
+        cur_txt = "—"
+
+    lines.append(
+        f"  {dim('Draft 接受率')}  "
+        f"{dim('累计')} {cum_txt}   {dim('窗口')} {win_txt}   {dim('上一步')} {cur_txt}"
+    )
+    tracker: EngineTracker | None = eng.get("tracker")
+    if tracker and tracker.accept_hist:
+        lines.append(f"                {dim('接受率趋势')} {cyan(sparkline(list(tracker.accept_hist), 0.0, 1.0))}")
+
+    # ---- Decode / TPS ----
+    dec = st["decode"]
+    cum_dec = fmt_tps(dec.get("tokens_per_second"))
+    win_dec = fmt_tps(win.get("decode_tps")) if win and win.get("decode_tps") is not None else "—"
+    cur_dec_batch_tps = (
+        fmt_tps(cur_dec.get("tokens_per_second"))
+        if cur_dec.get("valid") and cur_dec.get("tokens_per_second") is not None else "—"
+    )
+    tok_cycle = dec.get("tok_per_cycle")
+    win_cycle = win.get("tok_per_cycle") if win else None
+    cycle_txt = fmt_tps(win_cycle, 2) if win_cycle is not None else (
+        fmt_tps(tok_cycle, 2) if tok_cycle is not None else "—"
+    )
+    d_per_cycle = dec.get("drafted_per_cycle")
+    d_txt = fmt_tps(win.get("drafted_per_cycle") if win and win.get("drafted_per_cycle") is not None else d_per_cycle, 1)
+    lines.append(
+        f"  {dim('Decode TPS')}   "
+        f"{dim('累计')} {bold(cyan(cum_dec))}   {dim('窗口')} {cyan(win_dec)}   "
+        f"{dim('上一步')} {cyan(cur_dec_batch_tps)} tok/s   "
+        f"{dim('tok/cycle(AL)')} {cycle_txt}   {dim('草稿/步')} {d_txt}"
+    )
+    if tracker and tracker.decode_hist:
+        lines.append(f"                {dim('Decode 趋势')} {cyan(sparkline(list(tracker.decode_hist)))}")
+
+    # ---- Prefill ----
+    pre = st["prefill"]
+    cum_pre = fmt_tps(pre.get("tokens_per_second"))
+    win_pre = fmt_tps(win.get("prefill_tps")) if win and win.get("prefill_tps") is not None else "—"
+    cur_pre = pre.get("current") or {}
+    pre_active = st["scheduler"]["prefilling"] > 0
+    pre_label = "当前批" if pre_active else "最近批"
+    if cur_pre.get("valid") and cur_pre.get("tokens_per_second") is not None:
+        pre_cur_txt = (
+            f"{cyan(fmt_tps(cur_pre.get('tokens_per_second')))} tok/s "
+            f"({fmt_int(cur_pre.get('input_tokens'))} tok / {fmt_ms(cur_pre.get('wall_ms'))})"
+        )
+    else:
+        pre_cur_txt = "—"
+    lines.append(
+        f"  {dim('Prefill TPS')}  "
+        f"{dim('累计')} {bold(cyan(cum_pre))}   {dim('窗口')} {cyan(win_pre)}   "
+        f"{dim(pre_label)} {pre_cur_txt}"
+    )
+    if tracker and tracker.prefill_hist:
+        lines.append(f"                {dim('Prefill趋势')} {cyan(sparkline(list(tracker.prefill_hist)))}")
+
+    # ---- TTFT / 请求 ----
+    ttft = st.get("ttft_ms") or {}
+    itl = st.get("itl_ms") or {}
+    if (ttft.get("samples") or 0) > 0:
+        ttft_txt = (
+            f"{dim('TTFT p50')} {fmt_ms(ttft.get('p50'))}  {dim('p95')} {fmt_ms(ttft.get('p95'))}   "
+            f"{dim('ITL p50')} {fmt_ms(itl.get('p50'), 1)}"
+        )
+    else:
+        ttft_txt = f"{dim('TTFT')} —   {dim('ITL')} —"
+    sched = st["scheduler"]
+    reqs = st["requests"]
+    active_desc = []
+    for r in st["active_requests"]:
+        phase = r.get("phase") or "?"
+        extra = ""
+        if phase == "decode" and r.get("generated_tokens") is not None:
+            extra = f" {fmt_int(r['generated_tokens'])}tok"
+        elif phase == "prefill":
+            extra = f" {fmt_int(r.get('prompt_processed'))}/{fmt_int(r.get('prompt_tokens'))}"
+        active_desc.append(f"{phase}{extra}")
+    active_txt = ", ".join(active_desc) if active_desc else "无"
+    lines.append(
+        f"  {dim('请求')}       进行中 {len(st['active_requests'])} ({active_txt}) "
+        f"{dim('排队')} {sched['queued']}  "
+        f"{dim('完成')} {reqs['completed']}/{reqs['submitted']}  "
+        f"{dim('预填充')} {sched['prefilling']}  {dim('解码')} {sched['decoding']}"
+    )
+    lines.append(f"                {ttft_txt}")
+
+    # ---- 缓存 / 内存 ----
+    cache = st["cache"]
+    mem = st["memory"]
+    if (cache.get("prompt_tokens") or 0) > 0:
+        cache_txt = (
+            f"{fmt_pct(cache.get('token_hit_rate'))} "
+            f"({fmt_int(cache.get('reused_tokens'))}/{fmt_int(cache.get('prompt_tokens'))})"
+        )
+    else:
+        cache_txt = "—"
+    lines.append(
+        f"  {dim('缓存命中')}   token {cache_txt}   "
+        f"{dim('内存')} {fmt_gb(mem.get('current_bytes'))} / {fmt_gb(mem.get('limit_bytes'))}   "
+        f"{dim('峰值')} {fmt_gb(mem.get('peak_bytes'))}"
+    )
+    return lines
+
+
+def render_frame(engines: list[dict], omlx_info: dict, interval: float, window_s: float,
+                 session_start: float) -> tuple[list[str], int]:
+    now = time.time()
+    head = (
+        f"{bold('oMLX 实时监控')}  {dim(time.strftime('%H:%M:%S', time.localtime(now)))}  "
+        f"{dim(f'刷新 {interval:.1f}s · 窗口 {window_s:.0f}s')}  "
+        f"{dim(f'引擎 {len(engines)}')}"
+    )
+    lines = [head]
+    lines.append(dim("─" * 96))
+    if not engines:
+        lines.append(yellow("未发现正在运行的 oMLX Splash 引擎。"))
+        if not omlx_info.get("ok"):
+            lines.append(red(f"oMLX 服务不可达: {omlx_info.get('error')}"))
+        elif not omlx_info.get("loaded_ids"):
+            lines.append(dim("oMLX 当前没有已加载的模型。"))
+    for i, eng in enumerate(engines):
+        if i:
+            lines.append("")
+        lines.extend(render_engine(eng, now))
+
+    lines.append(dim("─" * 96))
+    graded = [e for e in engines if e.get("snap") and not e.get("error")]
+    if graded:
+        for eng in graded:
+            g = eng.get("grade") or compute_live_grade(eng.get("snap"))
+            if not g:
+                continue
+            prefix = ""
+            if len(graded) > 1:
+                prefix = f"{bold(eng.get('model') or '')}  "
+            if g.get("tier") == "—":
+                lines.append(
+                    f"{bold('实时等级')}  {prefix}{tier_badge('—')}  {dim(g.get('summary') or '等待首个请求')}"
+                )
+                continue
+            comps = g.get("components") or {}
+            labels = (("draft", "Draft"), ("decode", "Decode"), ("prefill", "Prefill"), ("ttft", "TTFT"))
+            comp_txt = " · ".join(f"{name} {comps[k]:.0f}" for k, name in labels if k in comps)
+            score = g.get("score") or 0.0
+            lines.append(
+                f"{bold('实时等级')}  {prefix}{tier_badge(g['tier'])}  {bold(f'{score:.1f}')} 分  ·  "
+                f"{comp_txt}  {dim('(' + g.get('basis', '') + ')')}"
+            )
+        lines.append(dim("评分: Draft 20% · Decode 35% · Prefill 35% · TTFT 10%  |  S+≥88 S≥74 A≥58 B≥40 C<40"))
+    lines.append(dim("数据源: Splash /status · Ctrl+C 退出"))
+    return lines, now
+
+
+def print_lines(lines: list[str], clear: bool) -> None:
+    if clear:
+        sys.stdout.write("\033[H\033[2J")
+    for line in lines:
+        # 清除行尾残留
+        sys.stdout.write(line + ("\033[K\n" if clear else "\n"))
+    sys.stdout.flush()
+
+
+# --------------------------------------------------------------------------- #
+# 主循环
+# --------------------------------------------------------------------------- #
+
+def collect(base_url: str, key: str | None, model_settings: dict,
+            trackers: dict[str, EngineTracker], window_s: float) -> tuple[list[dict], dict]:
+    omlx_info = omlx_loaded_models(base_url, key)
+    loaded_ids = omlx_info.get("loaded_ids") or []
+    engines = discover_splash_engines(loaded_ids, model_settings)
+
+    # 清理已消失引擎的 tracker
+    alive = {f"{e['pid']}:{e['port']}" for e in engines}
+    for k in list(trackers.keys()):
+        if k not in alive:
+            del trackers[k]
+
+    for eng in engines:
+        if eng.get("error"):
+            continue
+        tracker_key = f"{eng['pid']}:{eng['port']}"
+        tracker = trackers.get(tracker_key)
+        if tracker is None:
+            tracker = trackers[tracker_key] = EngineTracker(tracker_key)
+        snap = extract_snapshot(eng["status"])
+        snap = tracker.update(snap, window_s)
+        eng["snap"] = snap
+        eng["tracker"] = tracker
+        eng["grade"] = compute_live_grade(snap)
+
+    return engines, omlx_info
+
+
+def build_json(engines: list[dict], omlx_info: dict, now: float) -> dict:
+    out_engines = []
+    for eng in engines:
+        if eng.get("error"):
+            out_engines.append({
+                "model": eng.get("model"),
+                "port": eng.get("port"),
+                "pid": eng.get("pid"),
+                "error": eng.get("error"),
+            })
+            continue
+        st = eng["snap"]
+        out_engines.append({
+            "model": eng.get("model"),
+            "live_grade": eng.get("grade"),
+            "splash_model": eng.get("splash_model"),
+            "draft_model": eng.get("draft_model"),
+            "port": eng.get("port"),
+            "pid": eng.get("pid"),
+            "ready": st["ready"],
+            "context_tokens": st["context"],
+            "draft_acceptance": {
+                "cumulative_rate": st["acceptance"]["rate"],
+                "drafted_tokens": st["acceptance"]["drafted"],
+                "accepted_tokens": st["acceptance"]["accepted"],
+                "window_rate": (st.get("window") or {}).get("draft_acceptance_rate"),
+                "window_drafted": (st.get("window") or {}).get("drafted"),
+                "window_accepted": (st.get("window") or {}).get("accepted"),
+                "last_batch": st["decode"]["current"],
+            },
+            "prefill": {
+                **st["prefill"],
+                "window_tps": (st.get("window") or {}).get("prefill_tps"),
+            },
+            "decode": {
+                **st["decode"],
+                "window_tps": (st.get("window") or {}).get("decode_tps"),
+                "window_tok_per_cycle": (st.get("window") or {}).get("tok_per_cycle"),
+            },
+            "ttft_ms": st["ttft_ms"],
+            "itl_ms": st["itl_ms"],
+            "scheduler": st["scheduler"],
+            "requests": st["requests"],
+            "active_requests": st["active_requests"],
+            "cache": st["cache"],
+            "memory": st["memory"],
+        })
+    return {
+        "timestamp": now,
+        "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "omlx": {
+            "ok": omlx_info.get("ok"),
+            "loaded_models": omlx_info.get("loaded_ids"),
+            "error": omlx_info.get("error"),
+        },
+        "engines": out_engines,
+    }
+
+
+def main() -> int:
+    global COLOR, NO_COLOR
+
+    parser = argparse.ArgumentParser(
+        prog="omlx-live",
+        description="实时查看 oMLX 当前运行模型的 Draft 接受率、Decode TPS 与 Prefill TPS",
+    )
+    parser.add_argument("-i", "--interval", type=float, default=1.0,
+                        help="刷新间隔秒数（默认 1.0）")
+    parser.add_argument("-w", "--window", type=float, default=5.0,
+                        help="滑动窗口秒数，用于计算窗口接受率/TPS（默认 5）")
+    parser.add_argument("--once", action="store_true", help="打印一次快照后退出")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出（配合 --watch 每行一条）")
+    parser.add_argument("--watch", action="store_true", help="强制持续刷新（即使非终端）")
+    parser.add_argument("--plain", action="store_true", help="不输出颜色/清屏控制符")
+    parser.add_argument("--no-color", action="store_true", help="禁用颜色")
+    args = parser.parse_args()
+
+    if args.no_color or args.plain or args.json:
+        NO_COLOR = True
+    if args.plain:
+        COLOR = False
+
+    interval = max(0.2, args.interval)
+    window_s = max(interval, args.window)
+
+    base_url, key = read_omlx_config()
+    model_settings = read_model_settings()
+    trackers: dict[str, EngineTracker] = {}
+
+    live = not args.once and (sys.stdout.isatty() or args.watch) and not args.json
+    json_live = args.json and args.watch and not args.once
+    is_tty = sys.stdout.isatty() and not args.plain
+
+    # 首帧数据；为了窗口指标在首帧就有些数据，实时模式先采两次
+    engines, omlx_info = collect(base_url, key, model_settings, trackers, window_s)
+    session_start = time.time()
+
+    old_winch = None
+    stop = {"flag": False}
+
+    def _stop(signum, frame):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+
+    if live and is_tty:
+        sys.stdout.write("\033[?25l")  # 隐藏光标
+        sys.stdout.flush()
+    try:
+        first = True
+        while True:
+            if not first:
+                time.sleep(interval)
+                if stop["flag"]:
+                    break
+                # 逐引擎增量刷新前重新采集
+                engines, omlx_info = collect(base_url, key, model_settings, trackers, window_s)
+            first = False
+            now = time.time()
+
+            if args.json:
+                print(json.dumps(build_json(engines, omlx_info, now), ensure_ascii=False))
+                sys.stdout.flush()
+                if not json_live:
+                    break
+                if stop["flag"]:
+                    break
+                continue
+
+            lines, _ = render_frame(engines, omlx_info, interval, window_s, session_start)
+            if live:
+                print_lines(lines, clear=is_tty)
+                if stop["flag"]:
+                    break
+            else:
+                print_lines(lines, clear=False)
+                break
+    finally:
+        if live and is_tty:
+            sys.stdout.write("\033[?25h\033[0m\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
