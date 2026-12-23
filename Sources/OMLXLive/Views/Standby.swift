@@ -5,6 +5,14 @@ struct Standby: View {
     let store: Monitor
     var compact = false
     var body: some View {
+        if store.frame?.waitingForModel == true {
+            GradeRecap(counts: store.lastGrades, compact: compact)
+        } else {
+            status
+        }
+    }
+
+    private var status: some View {
         ZStack(alignment: .leading) {
             LinearGradient(colors: [Color.mintInk.opacity(0.075), .blue.opacity(0.04), .indigo.opacity(0.085)],
                            startPoint: .leading, endPoint: .trailing)
@@ -33,18 +41,21 @@ struct Standby: View {
     }
 }
 
-/// Decorative, static contour motif. Only the live chart plots actual data.
-private struct Ribbon: View {
+/// Decorative contour motif, separate from the measured data.
+struct Ribbon: View {
+    var neon = false
     var body: some View {
         Canvas { context, size in
-            let gradient = Gradient(stops: [
+            let gradient = neon ? Gradient(colors: [.cyan.opacity(0), Color(red: 0.16, green: 1, blue: 0.9), .cyan,
+                                                    Color(red: 0.54, green: 0.45, blue: 1), .pink]) : Gradient(stops: [
                 .init(color: .mintInk.opacity(0), location: 0),
                 .init(color: .mintInk.opacity(0.48), location: 0.30),
                 .init(color: .blue.opacity(0.55), location: 0.66),
                 .init(color: .indigo.opacity(0.3), location: 1)
             ])
-            for index in 0..<30 {
-                let k = CGFloat(index) / 29
+            let lines = neon ? 13 : 30
+            for index in 0..<lines {
+                let k = CGFloat(index) / CGFloat(lines - 1)
                 func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: size.width * x, y: size.height * y) }
                 var path = Path()
                 path.move(to: point(0, 0.61 - k * 0.14))
@@ -54,7 +65,8 @@ private struct Ribbon: View {
                               control1: point(0.67 - k * 0.19, -0.4 + k * 0.93), control2: point(0.61 + k * 0.18, 1.22 - k * 0.12))
                 path.addCurve(to: point(1.04, 0.44 + k * 0.35),
                               control1: point(0.86, 0.47 - k * 0.54), control2: point(0.92, 0.08 + k * 0.42))
-                context.stroke(path, with: .linearGradient(gradient, startPoint: .zero, endPoint: point(1, 0)), lineWidth: 0.85)
+                context.stroke(path, with: .linearGradient(gradient, startPoint: .zero, endPoint: point(1, 0)),
+                               lineWidth: neon ? 0.68 : 0.85)
             }
         }
     }

@@ -4,6 +4,48 @@ import LiveCore
 @testable import OMLXLive
 
 @MainActor
+@Test func prefillStopsOnFirstQuietPoll() throws {
+    let store = Monitor(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    defer { store.stop() }
+    func update(_ time: Int, prefilling: Int, decoding: Int, rate: Int? = nil) throws -> Engine {
+        let data = Data("""
+        {"timestamp":\(time),"omlx":{"ok":true},"engines":[{
+        "pid":1,"port":8001,"model":"Synthetic","ready":true,
+        "scheduler":{"prefilling":\(prefilling),"decoding":\(decoding)},
+        "prefill":{"input_tokens":400,"window_tps":\(rate.map(String.init) ?? "null"),"tokens_per_second":1500,
+                   "current":{"valid":true,"tokens_per_second":1300}},
+        "decode":{"output_tokens":200,"tokens_per_second":120},
+        "draft_acceptance":{"drafted_tokens":100,"cumulative_rate":0.4}}]}
+        """.utf8)
+        store.handle(.frame(try Snapshot.read(data)))
+        return try #require(store.engine)
+    }
+
+    let active = try update(1, prefilling: 1, decoding: 0, rate: 2000)
+    #expect(Metric.prefill.reading(active).value == 2000)
+    #expect(Metric.prefill.reading(active).basis == .window)
+    #expect(store.barDecode == "— t/s")
+    let decoding = try update(2, prefilling: 0, decoding: 1)
+    #expect(Metric.prefill.reading(decoding).value == nil)
+    #expect(Metric.prefill.reading(decoding).basis == .missing)
+    #expect(Metric.decode.reading(decoding).basis == .cumulative)
+    #expect(Metric.decode.reading(decoding).value == 120)
+    #expect(Metric.draft.reading(decoding).basis == .cumulative)
+    #expect(Metric.draft.reading(decoding).value == 0.4)
+    #expect(store.barDecode == "— t/s")
+    let idle = try update(3, prefilling: 0, decoding: 0)
+    #expect(store.badge == "空闲")
+    #expect(Metric.prefill.reading(idle).value == nil)
+    #expect(Metric.prefill.reading(idle).basis == .missing)
+    #expect(Metric.prefill.cumulative(idle) == 1500)
+    #expect(Metric.prefill.batch(idle) == 1300)
+    let points = try #require(store.history.series[idle.id])
+    #expect(points.map { $0.values[.prefill] } == [2000, nil, nil])
+    #expect(ImageRenderer(content: MenuPanel(store: store, open: {})).cgImage != nil)
+    #expect(ImageRenderer(content: Dashboard(store: store).frame(width: 780, height: 668)).cgImage != nil)
+}
+
+@MainActor
 @Test func syntheticDashboard() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let store = Monitor(directory: folder)
@@ -29,6 +71,7 @@ import LiveCore
     let engine = try #require(store.engine)
     #expect(store.history.series[engine.id]?.count == 61)
     #expect(store.badge == "生成中")
+    #expect(store.barDecode == "122 t/s")
     #expect(store.online)
     let summary = MenuPanel(store: store, open: {}).environment(\.colorScheme, .light)
         .background(Color.white)
@@ -49,5 +92,7 @@ import LiveCore
     }
     store.handle(.failed("模拟中断"))
     #expect(store.engine == nil && store.badge == "采集异常" && store.history.series.isEmpty)
+    #expect(ImageRenderer(content: MenuPanel(store: store, open: {})).cgImage != nil)
+    #expect(ImageRenderer(content: Dashboard(store: store).frame(width: 780, height: 668)).cgImage != nil)
     store.stop()
 }

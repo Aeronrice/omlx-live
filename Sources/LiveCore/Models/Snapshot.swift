@@ -6,6 +6,10 @@ package struct Snapshot: Decodable, Sendable {
     package let omlx: Server
     package let engines: [Engine]
 
+    package var waitingForModel: Bool {
+        omlx.ok && engines.isEmpty && omlx.loadedModels?.isEmpty != false
+    }
+
     package static func read(_ data: Data) throws -> Self {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

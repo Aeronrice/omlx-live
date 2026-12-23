@@ -7,23 +7,20 @@ final class Monitor {
     private(set) var frame: Snapshot?
     private(set) var usage: Usage?
     private(set) var history = History()
+    private(set) var lastGrades: GradeCounts
     private(set) var failure: String?
     private(set) var paused = false
     var pinned: String? { didSet { updateBar?() } }
-    var mode: BarMode {
-        didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: "barMode")
-            updateBar?()
-        }
-    }
     var interval: Int {
         didSet {
-            UserDefaults.standard.set(interval, forKey: "interval")
+            defaults.set(interval, forKey: "interval")
             if !paused { connect() }
         }
     }
 
     @ObservationIgnored var updateBar: (() -> Void)?
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var gradeRun = GradeRun()
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var nextUsageCheck = Date.distantPast
     @ObservationIgnored private var lastUsageDate: Date?
@@ -34,10 +31,11 @@ final class Monitor {
         return MonitorSource(script: script) { [weak self] event in self?.handle(event) }
     }()
 
-    init(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".omlx")) {
+    init(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".omlx"),
+         defaults: UserDefaults = .standard) {
         self.directory = directory
-        let defaults = UserDefaults.standard
-        mode = BarMode(rawValue: defaults.string(forKey: "barMode") ?? "") ?? .summary
+        self.defaults = defaults
+        lastGrades = GradeCounts(defaults.dictionary(forKey: "lastGradeCounts") as? [String: Int] ?? [:])
         let seconds = defaults.integer(forKey: "interval")
         interval = [1, 2, 3].contains(seconds) ? seconds : 1
     }
@@ -70,20 +68,9 @@ final class Monitor {
         return ("等待模型加载", "加载 Splash 模型后，实时速度和等级会自动显示。")
     }
 
-    var barTitle: String { mode.title(engine: engine, fallback: badge) }
-
-    var tooltip: String {
-        guard let engine, !engine.unavailable else { return "oMLX Live · " + message.title }
-        var lines = [engine.model + " · " + engine.state]
-        if let grade = engine.liveGrade, let score = grade.score {
-            lines.append("等级 \(grade.tier) · \(Format.number(score)) 分（\(grade.basis ?? "综合")）")
-        }
-        for metric in Metric.allCases {
-            let value = metric.window(engine)
-            let basis = value == nil ? "累计" : "近 5 秒"
-            lines.append("\(metric.rawValue)  " + Format.rate(value ?? metric.cumulative(engine), metric: metric) + "（\(basis)）")
-        }
-        return lines.joined(separator: "\n")
+    var barDecode: String? {
+        guard let engine, !engine.unavailable, engine.ready != false else { return nil }
+        return Format.decodeSpeed(Metric.decode.window(engine))
     }
 
     func connect() {
@@ -118,6 +105,14 @@ final class Monitor {
             frame = snapshot
             if let selected = pinned, !snapshot.engines.contains(where: { $0.id == selected }) { pinned = nil }
             history.record(snapshot)
+            if snapshot.waitingForModel {
+                if let completed = gradeRun.finish() {
+                    lastGrades = completed
+                    defaults.set(completed.byTier, forKey: "lastGradeCounts")
+                }
+            } else if let engine, snapshot.omlx.ok {
+                gradeRun.observe(engine)
+            }
             if Date() > nextUsageCheck { readUsage() }
         case .failed(let message):
             frame = nil

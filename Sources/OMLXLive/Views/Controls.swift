@@ -26,11 +26,6 @@ struct OptionsMenu: View {
     @Bindable var store: Monitor
     var body: some View {
         Menu {
-            Picker("菜单栏显示", selection: $store.mode) {
-                ForEach(BarMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-            }
-            .pickerStyle(.inline)
-            Divider()
             Picker("刷新间隔", selection: $store.interval) {
                 ForEach(1...3, id: \.self) { n in Text("每 \(n) 秒").tag(n) }
             }
@@ -45,7 +40,7 @@ struct OptionsMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .foregroundStyle(.secondary)
-        .help("菜单栏显示与刷新设置")
+        .help("刷新间隔与监控设置")
         .accessibilityLabel("监控设置")
     }
 }

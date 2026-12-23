@@ -11,8 +11,7 @@ private func frame(_ contents: String = "", at time: Int = 1) throws -> Snapshot
 @Test func noEngine() throws {
     let snapshot = try frame()
     #expect(snapshot.omlx.ok && snapshot.select(nil) == nil)
-    #expect(BarMode.summary.title(engine: nil, fallback: "待机") == "待机")
-    #expect(BarMode.icon.title(engine: nil, fallback: "待机").isEmpty)
+    #expect(snapshot.waitingForModel)
 }
 
 private let idle = """
@@ -44,11 +43,14 @@ private let busy = """
     #expect(Metric.decode.batch(e) == 120.4)
     #expect(Metric.draft.batch(e) == 0.4)
     #expect(Metric.draft.cumulative(e) == 0.38)
-    #expect(BarMode.summary.title(engine: e, fallback: "") == "S  123 t/s")
-    #expect(BarMode.draft.title(engine: e, fallback: "") == "45%")
-    #expect(BarMode.memory.title(engine: e, fallback: "") == "2.0 GiB")
-    #expect(BarMode.prefill.title(engine: e, fallback: "") == "1.2k t/s")
-    #expect(BarMode.tier.title(engine: e, fallback: "") == "S")
+    #expect(Format.decodeSpeed(Metric.decode.window(e)) == "123 t/s")
+    #expect(Format.decodeSpeed(1250) == "1.2k t/s")
+    #expect(Format.decodeSpeed(4.1) == "4.1 t/s")
+    #expect(Format.decodeSpeed(nil) == "— t/s")
+    #expect(e.liveGrade?.tier == "S")
+    #expect(Metric.draft.window(e) == 0.45)
+    #expect(Metric.prefill.window(e) == 1200)
+    #expect(Format.memory(e.memory?.currentBytes) == "2.0 GiB")
 }
 
 @Test func prefillAndQuiet() throws {
@@ -56,9 +58,10 @@ private let busy = """
     {"pid":3,"port":3,"model":"P","active_requests":[{"phase":"prefill"}],
     "prefill":{"input_tokens":700,"window_tps":2400}}
     """).engines.first)
-    #expect(BarMode.summary.title(engine: pre, fallback: "") == "P 2.4k t/s")
+    #expect(Metric.prefill.window(pre) == 2400)
+    #expect(Format.decodeSpeed(Metric.decode.window(pre)) == "— t/s")
     let engine = try #require(frame(idle).engines.first)
-    #expect(BarMode.summary.title(engine: engine, fallback: "") == "空闲")
+    #expect(engine.state == "空闲")
     #expect(Metric.decode.window(engine) == nil)
     #expect(Metric.decode.cumulative(engine) == 105.5)
     #expect(Metric.prefill.cumulative(engine) == nil)

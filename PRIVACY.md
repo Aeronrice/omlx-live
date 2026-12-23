@@ -13,7 +13,7 @@ oMLX Live runs on your Mac. It has no analytics SDK, remote crash reporter or ac
 
 The app runs its own bundled Python collector. The collector reads process information in memory and may see other command arguments or environment values. It selects the fields required for monitoring. It does not save raw process listings or include credentials in its output. Authentication is sent to the local service via HTTP headers. Proxy forwarding and HTTP redirects are disabled. Requests are restricted to the IPv4 and IPv6 loopback addresses. Use trusted local services and a trusted Python installation.
 
-The monitor keeps recent chart samples in memory for up to 60 seconds of sampling. macOS stores display preferences and window placement. Local system logs may record window and panel state changes. Exiting stops collection. Existing oMLX statistics belong to oMLX and are not removed. The CLI output and visible interface can contain model names, usage figures, process identifiers and request metadata. Do not upload them without redaction.
+The monitor keeps recent chart samples in memory for up to 60 seconds of sampling. macOS stores the polling interval, window placement and aggregate grade counts for the last graded run. Saved grade counts contain no model names, request IDs or timestamps. Local system logs may record window and panel state changes. Exiting stops collection. Existing oMLX statistics belong to oMLX and are not removed. The CLI output and visible interface can contain model names, usage figures, process identifiers and request metadata. Do not upload them without redaction.
 
 ## 中文说明
 
@@ -21,5 +21,5 @@ The monitor keeps recent chart samples in memory for up to 60 seconds of samplin
 
 - 内置脚本读取 oMLX 的本机设置、模型配置和累计用量。它会检查当前用户的进程命令行，读取匹配的 Splash 进程环境以取得本机认证信息。处理时可能接触其他参数或环境值，原始列表不会写入文件。
 - 状态请求仅允许回环地址，关闭代理转发和 HTTP 重定向。密钥用于本地请求头，不输出到界面、日志或 JSON。请使用可信的本机服务和 Python 环境。
-- 趋势记录保留在内存中，时间范围为最近 60 秒。系统保存显示偏好和窗口位置，系统日志仅记录窗口或面板状态。退出后停止采集，不删除 oMLX 原本保存的统计数据。
+- 趋势记录保留在内存中，时间范围为最近 60 秒。系统在本机保存刷新间隔、窗口位置和上一轮有评级的各等级触发次数。等级记录不含模型名、请求标识或时间戳。系统日志仅记录窗口或面板状态。退出后停止采集，不删除 oMLX 原本保存的统计数据。
 - 模型名、用量、端口、进程号和请求标识可能出现在窗口或命令行输出。录屏或提交问题前请先遮挡。本项目的预览图来自合成数据。

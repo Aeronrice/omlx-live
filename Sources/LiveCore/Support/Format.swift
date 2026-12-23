@@ -30,52 +30,10 @@ package enum Format {
         if metric == .draft { return percent(value) }
         return number(value) + (unit ? " tok/s" : "")
     }
-}
 
-package enum BarMode: String, Identifiable, CaseIterable, Sendable {
-    case summary = "等级与速度"
-    case tier = "实时等级"
-    case decode = "解码速度"
-    case prefill = "预填充速度"
-    case draft = "草稿接受率"
-    case memory = "引擎内存"
-    case icon = "仅图标"
-
-    package var id: Self { self }
-
-    package func title(engine: Engine?, fallback: String) -> String {
-        if self == .icon { return "" }
-        guard let engine else { return fallback }
-        if engine.unavailable { return "异常" }
-        if engine.ready == false { return "加载中" }
-        let tier = engine.liveGrade?.tier ?? "—"
-        func speed(_ value: Double?) -> String? {
-            guard let value else { return nil }
-            if value >= 1000 { return Format.number(value / 1000) + "k t/s" }
-            return Format.number(value, value < 10 ? 1 : 0) + " t/s"
-        }
-
-        let decode = speed(engine.decode?.windowTps)
-        let prefill = speed(engine.prefill?.windowTps)
-        switch self {
-        case .summary:
-            let activity: String
-            if engine.prefilling && !engine.decoding {
-                activity = prefill.map { "P " + $0 } ?? engine.state
-            } else if let decode {
-                activity = decode
-            } else if let prefill, !engine.decoding {
-                activity = "P " + prefill
-            } else {
-                activity = engine.state
-            }
-            return tier == "—" ? activity : tier + "  " + activity
-        case .tier: return tier == "—" ? "待采样" : tier
-        case .decode: return decode ?? engine.state
-        case .prefill: return prefill ?? engine.state
-        case .draft: return engine.draftAcceptance?.windowRate.map { Format.percent($0, 0) } ?? engine.state
-        case .memory: return Format.memory(engine.memory?.currentBytes)
-        case .icon: return ""
-        }
+    package static func decodeSpeed(_ value: Double?) -> String {
+        guard let value, value.isFinite, value >= 0 else { return "— t/s" }
+        if value >= 1000 { return number(value / 1000) + "k t/s" }
+        return number(value, value < 10 ? 1 : 0) + " t/s"
     }
 }

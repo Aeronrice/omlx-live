@@ -21,6 +21,7 @@ final class MenuBar: NSObject {
             button.image = LiveLogo.menuIcon()
             button.imageScaling = .scaleProportionallyDown
             button.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+            button.toolTip = "oMLX Live · 点击查看详情"
             button.target = self
             button.action = #selector(toggle)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -36,14 +37,11 @@ final class MenuBar: NSObject {
 
     private func update() {
         guard let button = item.button else { return }
-        let title = store.barTitle
-        if button.title != title {
-            button.title = title
-            button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
-        }
-        if title.isEmpty { button.imagePosition = .imageOnly }
-        button.toolTip = store.tooltip
-        button.setAccessibilityLabel("oMLX Live，" + (title.isEmpty ? store.badge : title))
+        let speed = store.barDecode
+        let title = speed ?? store.badge
+        if button.title != title { button.title = title }
+        button.imagePosition = speed == nil ? .imageLeading : .noImage
+        button.setAccessibilityLabel("oMLX Live，" + (speed == nil ? title : "解码速度 " + title))
     }
 
     @objc private func showWindow() {
