@@ -21,6 +21,18 @@ package enum Metric: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    package enum Basis: String {
+        case window = "近 5 秒"
+        case cumulative = "累计"
+        case missing = "待采样"
+    }
+
+    package func reading(_ engine: Engine) -> (value: Double?, basis: Basis) {
+        if let value = window(engine) { return (value, .window) }
+        if self != .prefill, let value = cumulative(engine) { return (value, .cumulative) }
+        return (nil, .missing)
+    }
+
     package func cumulative(_ engine: Engine) -> Double? {
         switch self {
         case .decode: (engine.decode?.outputTokens ?? 0) > 0 ? engine.decode?.tokensPerSecond : nil

@@ -94,8 +94,7 @@ struct Rates: View {
         HStack(spacing: compact ? 5 : 12) {
             ForEach(Metric.allCases) { metric in
                 let selected = selection == metric
-                let recent = metric.window(engine)
-                let value = recent ?? metric.cumulative(engine)
+                let reading = metric.reading(engine)
                 Button { selection = metric } label: {
                     VStack(alignment: .leading, spacing: compact ? 5 : 8) {
                         HStack(spacing: 5) {
@@ -104,19 +103,18 @@ struct Rates: View {
                             if !compact { Text(metric.title).foregroundStyle(.secondary).font(.caption) }
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(Format.rate(value, metric: metric, unit: false))
+                            Text(Format.rate(reading.value, metric: metric, unit: false))
                                 .font(.system(size: compact ? 18 : 25, weight: .semibold, design: .rounded))
                                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
                             if !compact && metric != .draft { Text("tok/s").font(.caption).foregroundStyle(.secondary) }
                         }
                         if compact {
-                            let basis = (recent == nil ? (value == nil ? "待采样" : "累计") : "近 5 秒")
-                            Text(basis + (metric == .draft ? "" : " · t/s")).font(.system(size: 10)).foregroundStyle(.secondary)
+                            Text(reading.basis.rawValue + (metric == .draft ? "" : " · t/s")).font(.system(size: 10)).foregroundStyle(.secondary)
                         } else {
                             HStack {
-                                Text(recent == nil && value != nil ? "近 5 秒" : "累计")
+                                Text(reading.basis == .cumulative ? "近 5 秒" : "累计")
                                 Spacer()
-                                Text(Format.rate(recent == nil && value != nil ? nil : metric.cumulative(engine), metric: metric, unit: false))
+                                Text(Format.rate(reading.basis == .cumulative ? nil : metric.cumulative(engine), metric: metric, unit: false))
                             }
                             HStack {
                                 Text("最近批次")
@@ -134,7 +132,7 @@ struct Rates: View {
                     }
                     .overlay(alignment: .topTrailing) {
                         if !compact {
-                            Text(recent == nil && value != nil ? "累计" : "近 5 秒")
+                            Text(reading.basis.rawValue)
                                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
                                 .padding(14)
                         }

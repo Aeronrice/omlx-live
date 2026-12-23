@@ -36,14 +36,14 @@ struct GradeView: View {
             VStack(alignment: .leading, spacing: 11) {
                 Text("实时评分  ·  " + (grade?.basis ?? "待采样")).font(.headline)
                 Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
-                    GridRow { Text("指标"); Text("权重"); Text("得分") }.foregroundStyle(.secondary)
+                    GridRow { Text("指标"); Text("基础权重"); Text("得分") }.foregroundStyle(.secondary)
                     ForEach([("Draft","20%"),("Decode","35%"),("Prefill","35%"),("TTFT","10%")], id: \.0) { key, weight in
                         GridRow { Text(key); Text(weight); Text(Format.number(grade?.components?[key.lowercased()])) }
                     }
                 }.monospacedDigit()
                 Divider()
                 Text("S+ ≥ 88    S ≥ 74    A ≥ 58    B ≥ 40    C < 40").font(.caption)
-                Text("使用 omlx-live 的评分。样本不足时参考累计值，缺失项不计分。")
+                Text("近 5 秒内连续预填充至少 128 个 token 时，Prefill 才计分。缺失项不计分，其余权重按比例调整。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.padding(18).frame(width: 268)
         }

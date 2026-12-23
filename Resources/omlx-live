@@ -78,7 +78,7 @@ def _live_tier(score: float) -> str:
 
 
 def compute_live_grade(snap: dict | None) -> dict | None:
-    """根据当前实时参数计算综合等级。优先用滑动窗口值，窗口样本不足时回落累计值。"""
+    """根据当前参数计算等级。只有 Draft 和 Decode 在窗口样本不足时使用累计值。"""
     if not snap:
         return None
 
@@ -124,13 +124,11 @@ def compute_live_grade(snap: dict | None) -> dict | None:
     elif (snap["decode"].get("output_tokens") or 0) > 0:
         decode_tps = snap["decode"].get("tokens_per_second")
 
-    # 3) Prefill TPS
+    # 3) Prefill 是间歇性的，历史累计值不能代表本轮预填充。
     prefill_tps = None
     if (win.get("prefill_tokens") or 0) >= 128 and win.get("prefill_tps") is not None:
         prefill_tps = win["prefill_tps"]
         used_window = True
-    elif (snap["prefill"].get("input_tokens") or 0) > 0:
-        prefill_tps = snap["prefill"].get("tokens_per_second")
 
     # 4) TTFT p50
     ttft_ms = None
@@ -144,7 +142,7 @@ def compute_live_grade(snap: dict | None) -> dict | None:
         comps["draft"] = sum(w * s for w, s in draft_parts) / total_w
     if decode_tps is not None:
         comps["decode"] = _interp(decode_tps, DECODE_POINTS)
-    if prefill_tps is not None and (snap["prefill"].get("input_tokens") or 0) >= 64:
+    if prefill_tps is not None:
         comps["prefill"] = _interp(prefill_tps, PREFILL_POINTS)
     if ttft_ms is not None:
         comps["ttft"] = _interp(ttft_ms, TTFT_MS_POINTS)
@@ -155,7 +153,7 @@ def compute_live_grade(snap: dict | None) -> dict | None:
             "score": None,
             "components": {},
             "basis": "待采样",
-            "summary": "等待首个请求（暂无实时参数）",
+            "summary": "等待有效采样",
         }
 
     avail = [(LIVE_GRADE_WEIGHTS[k], v) for k, v in comps.items() if k in LIVE_GRADE_WEIGHTS]
@@ -580,6 +578,20 @@ class EngineTracker:
         self.decode_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
         self.prefill_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
 
+    def _prefill_delta(self, base: dict) -> tuple[int, float]:
+        # 短请求可能在两次轮询之间完成。只回溯窗口内 token 和耗时都连续增长的区间。
+        samples = reversed(self.samples)
+        current = next(samples)["counters"]
+        start = current
+        for sample in samples:
+            older = sample["counters"]
+            if older["prefill_tok"] >= start["prefill_tok"] or older["prefill_ms"] >= start["prefill_ms"]:
+                break
+            start = older
+            if sample is base:
+                break
+        return current["prefill_tok"] - start["prefill_tok"], current["prefill_ms"] - start["prefill_ms"]
+
     def update(self, snap: dict, window_s: float) -> dict:
         cur_counters = snap["counters"]
         prev = self.samples[-1] if self.samples else None
@@ -606,8 +618,7 @@ class EngineTracker:
             bc = base["counters"]
             d_draft = cur_counters["drafted"] - bc["drafted"]
             d_acc = cur_counters["accepted"] - bc["accepted"]
-            d_pre_tok = cur_counters["prefill_tok"] - bc["prefill_tok"]
-            d_pre_ms = cur_counters["prefill_ms"] - bc["prefill_ms"]
+            d_pre_tok, d_pre_ms = self._prefill_delta(base)
             d_dec_tok = cur_counters["decode_tok"] - bc["decode_tok"]
             d_dec_ms = cur_counters["decode_ms"] - bc["decode_ms"]
             d_cycles = cur_counters["decode_cycles"] - bc["decode_cycles"]
