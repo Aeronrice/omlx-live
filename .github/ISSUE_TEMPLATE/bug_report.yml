@@ -10,7 +10,7 @@ body:
     id: versions
     attributes:
       label: App and macOS versions / 版本
-      placeholder: oMLX Live 1.0.0, macOS 15
+      placeholder: oMLX Live 1.1.0, macOS 15
     validations:
       required: true
   - type: textarea
