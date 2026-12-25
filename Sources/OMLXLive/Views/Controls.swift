@@ -54,7 +54,7 @@ struct EnginePicker: View {
                     Text("自动跟随活跃引擎").tag(String?.none)
                     Divider()
                     ForEach(engines) { engine in
-                        Text(String(engine.model.prefix(25)) + " · \(engine.port)").tag(Optional(engine.id))
+                        Text("\(engine.runtimeName) · \(engine.model) · \(String(engine.port))").tag(Optional(engine.id))
                     }
                 }
                 .pickerStyle(.inline)

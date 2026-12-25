@@ -24,9 +24,10 @@ package struct GradeRun: Sendable {
     package init() {}
 
     package mutating func observe(_ engine: Engine) {
-        guard !engine.unavailable, engine.ready != false else { return }
-        let input = engine.prefill?.inputTokens ?? 0
-        let output = engine.decode?.outputTokens ?? 0
+        guard !engine.unavailable, engine.ready != false, engine.native?.activityAvailable != false else { return }
+        // Session totals can lag an oMLX request or be unavailable independently of live activity.
+        let input = engine.isNative ? 0 : engine.prefill?.inputTokens ?? 0
+        let output = engine.isNative ? 0 : engine.decode?.outputTokens ?? 0
         // Short requests can finish between polls. A lingering window or cumulative
         // score alone is not evidence of new work on an idle engine.
         let progressed: Bool

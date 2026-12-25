@@ -92,7 +92,7 @@ struct Rates: View {
 
     var body: some View {
         HStack(spacing: compact ? 5 : 12) {
-            ForEach(Metric.allCases) { metric in
+            ForEach(engine.metrics) { metric in
                 let selected = selection == metric
                 let reading = metric.reading(engine)
                 Button { selection = metric } label: {
@@ -101,6 +101,10 @@ struct Rates: View {
                             Circle().fill(metric.tint).frame(width: 6, height: 6)
                             Text(metric.rawValue).font(.system(size: compact ? 11 : 13, weight: .medium))
                             if !compact { Text(metric.title).foregroundStyle(.secondary).font(.caption) }
+                            if compact && engine.isNative {
+                                Spacer()
+                                Text("实时 · t/s").font(.system(size: 10)).foregroundStyle(.secondary)
+                            }
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Text(Format.rate(reading.value, metric: metric, unit: false))
@@ -108,7 +112,20 @@ struct Rates: View {
                                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
                             if !compact && metric != .draft { Text("tok/s").font(.caption).foregroundStyle(.secondary) }
                         }
-                        if compact {
+                        if engine.isNative {
+                            HStack {
+                                Text("会话均速")
+                                Spacer()
+                                Text(Format.rate(metric.cumulative(engine), metric: metric, unit: false))
+                            }.font(.system(size: compact ? 10 : 12)).foregroundStyle(.secondary)
+                            if !compact {
+                                HStack {
+                                    Text(metric == .decode ? "当前请求已生成 Token" : "当前请求已预填充 Token")
+                                    Spacer()
+                                    Text(Format.count(metric.activeTokens(engine)))
+                                }
+                            }
+                        } else if compact {
                             Text(reading.basis.rawValue + (metric == .draft ? "" : " · t/s")).font(.system(size: 10)).foregroundStyle(.secondary)
                         } else {
                             HStack {
@@ -141,6 +158,9 @@ struct Rates: View {
                 }
                 .buttonStyle(.plain).help("查看" + metric.title + "趋势")
             }
+        }
+        .onChange(of: engine.isNative, initial: true) {
+            if !engine.metrics.contains(selection) { selection = .decode }
         }
     }
 }

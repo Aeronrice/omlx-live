@@ -3,7 +3,7 @@
 omlx-live — oMLX 运行中模型的实时监控（Draft 接受率 / Decode TPS / Prefill TPS）。
 
 数据来源：
-  * oMLX  : http://127.0.0.1:<server.port>/v1/models/status（读取 ~/.omlx/settings.json）
+  * oMLX  : 本机 /v1/models/status、/admin/api/activity 与分模型 /admin/api/stats
   * Splash: 每个运行引擎的 /status（自动通过进程发现端口与 SPLASH_API_KEY）
 
 用法：
@@ -26,7 +26,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from collections import deque
 from pathlib import Path
 
@@ -78,12 +78,13 @@ def _live_tier(score: float) -> str:
 
 
 def compute_live_grade(snap: dict | None) -> dict | None:
-    """根据当前参数计算等级。只有 Draft 和 Decode 在窗口样本不足时使用累计值。"""
+    """原生 oMLX 只使用实时速度。Splash 的 Draft 和 Decode 可回退到累计值。"""
     if not snap:
         return None
 
-    # 还没有任何采样数据
-    if (snap["decode"]["output_tokens"] or 0) <= 0 and (snap["prefill"]["input_tokens"] or 0) <= 0:
+    # oMLX 的会话计数在请求结束后才更新，首个请求也要使用实时数据。
+    native = snap.get("runtime") == "omlx"
+    if not native and (snap["decode"]["output_tokens"] or 0) <= 0 and (snap["prefill"]["input_tokens"] or 0) <= 0:
         return {
             "tier": "—",
             "score": None,
@@ -100,7 +101,7 @@ def compute_live_grade(snap: dict | None) -> dict | None:
     if (win.get("drafted") or 0) >= 16 and win.get("draft_acceptance_rate") is not None:
         p = win["draft_acceptance_rate"]
         used_window = True
-    elif snap["acceptance"]["drafted"] > 0:
+    elif not native and snap["acceptance"]["drafted"] > 0:
         p = snap["acceptance"]["rate"]
 
     al = None
@@ -121,7 +122,7 @@ def compute_live_grade(snap: dict | None) -> dict | None:
     if (win.get("decode_tokens") or 0) >= 8 and win.get("decode_tps") is not None:
         decode_tps = win["decode_tps"]
         used_window = True
-    elif (snap["decode"].get("output_tokens") or 0) > 0:
+    elif not native and (snap["decode"].get("output_tokens") or 0) > 0:
         decode_tps = snap["decode"].get("tokens_per_second")
 
     # 3) Prefill 是间歇性的，历史累计值不能代表本轮预填充。
@@ -164,7 +165,7 @@ def compute_live_grade(snap: dict | None) -> dict | None:
         "tier": tier,
         "score": round(score, 1),
         "components": {k: round(v, 1) for k, v in comps.items()},
-        "basis": "窗口" if used_window else "累计",
+        "basis": "实时" if native else ("窗口" if used_window else "累计"),
         "inputs": {
             "acceptance_rate": p,
             "acceptance_length": al,
@@ -233,8 +234,13 @@ def http_json(url: str, key: str | None = None, timeout: float = 2.0):
         headers["Authorization"] = f"Bearer {key}"
         headers["x-api-key"] = key
     req = urllib.request.Request(url, headers=headers)
-    with LOCAL_HTTP.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with LOCAL_HTTP.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.fp is not None:
+            exc.close()
+        raise
 
 
 def safe_error(exc: Exception) -> str:
@@ -369,11 +375,11 @@ def discover_splash_engines(loaded_ids: list[str], model_settings: dict) -> list
     # 映射 splash 进程上的 --model omlx/<id>-<hash> 到 omlx 模型 id
     def match_model_id(splash_model: str) -> str:
         name = splash_model[len("omlx/"):] if splash_model.startswith("omlx/") else splash_model
-        for mid in loaded_ids:
+        for mid in sorted(loaded_ids, key=len, reverse=True):
             if name == mid or name.startswith(mid + "-"):
                 return mid
         # 去掉尾部 -<8位十六进制>
-        return re.sub(r"-[0-9a-f]{8}$", "", splash_model)
+        return re.sub(r"-[0-9a-f]{8}$", "", name)
 
     # 从 splash serve 命令行里解析 draft 模型（作为 model_settings 的后备）
     draft_by_splash_model: dict[str, str] = {}
@@ -441,7 +447,11 @@ def omlx_loaded_models(base_url: str, key: str | None) -> dict:
     try:
         data = http_json(f"{base_url}/v1/models/status", key, timeout=2.0)
         models = data.get("models") or []
-        loaded = [m for m in models if m.get("loaded")]
+        # Profiles mirror their source, and the built-in converter is always loaded.
+        loaded = [m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)
+                  and m["id"] and (m.get("loaded") or m.get("is_loading"))
+                  and not m.get("source_model_id") and not m.get("is_helper")
+                  and m.get("engine_type") != "markitdown"]
         return {
             "ok": True,
             "loaded": loaded,
@@ -650,6 +660,158 @@ class EngineTracker:
         return snap
 
 
+def number(value):
+    if type(value) in (float, int) and 0 <= value <= sys.maxsize:
+        return value
+    return None
+
+
+def count(value):
+    return value if type(value) is int and 0 <= value <= sys.maxsize else None
+
+
+def rows(data, field):
+    items = data.get(field)
+    return [r for r in items if isinstance(r, dict)] if isinstance(items, list) else []
+
+
+def native_activity(base_url, key):
+    try:
+        data = http_json(f"{base_url}/admin/api/activity", key, timeout=1.5)
+        return {r["id"]: r for r in rows(data["active_models"], "models") if isinstance(r.get("id"), str)}
+    except Exception:
+        # A restricted key may allow model status but not the admin dashboard.
+        return {}
+
+
+class NativeTracker:
+    """oMLX reports live per-request rates separately from completed session totals."""
+
+    def __init__(self):
+        self.progress = {}
+        self.stats = {}
+        self.refresh_at = 0
+
+    def refresh_stats(self, base_url, key, model_id, now):
+        if now < self.refresh_at:
+            return
+        self.refresh_at = now + 5
+        query = urlencode({"model": model_id, "scope": "session"})
+        try:
+            data = http_json(f"{base_url}/admin/api/stats?{query}", key, timeout=1.5)
+            # Never cache the rest of the dashboard response or its request data.
+            self.stats = {k: count(data.get(k)) for k in (
+                "total_requests", "total_prompt_tokens", "total_completion_tokens", "total_cached_tokens"
+            )}
+            for k in ("avg_generation_tps", "avg_prefill_tps"):
+                self.stats[k] = number(data.get(k)) or None
+        except Exception:
+            self.stats = {}
+
+    def live_requests(self, activity, now, window_s):
+        requests = []
+        decode_tps = prefill_tps = 0.0
+        decode_tokens = prefill_tokens = 0
+        generating = rows(activity, "generating")
+        prefilling = rows(activity, "prefilling")
+        for row in generating:
+            tokens = count(row.get("generated_tokens"))
+            elapsed = number(row.get("elapsed_seconds"))
+            speed = number(row.get("tokens_per_second")) or None
+            if speed:
+                decode_tps += speed
+                decode_tokens += tokens or 0
+            requests.append({
+                "phase": "decode", "generated_tokens": tokens, "tokens_per_second": speed,
+                "prompt_tokens": count(row.get("prompt_tokens")), "max_new_tokens": count(row.get("max_tokens")),
+                "age_ms": elapsed * 1000 if elapsed is not None else None,
+            })
+
+        # oMLX keeps the last chunk speed until the next update. Only count
+        # contiguous progress of a still-prefilling request, never a repeated row.
+        progress = {}
+        for row in prefilling:
+            rid = row.get("request_id")
+            processed = count(row.get("processed"))
+            total = count(row.get("total"))
+            elapsed = number(row.get("elapsed"))
+            speed = None
+            if isinstance(rid, str) and rid and processed is not None:
+                previous, chunks = self.progress.get(rid, (0, deque(maxlen=EngineTracker.MAX_SAMPLES)))
+                delta = processed - previous
+                if delta > 0 and (total is None or processed < total):
+                    speed = number(row.get("speed")) or None
+                if speed:
+                    chunks.append((now, delta))
+                    while chunks and now - chunks[0][0] >= window_s:
+                        chunks.popleft()
+                    prefill_tokens += sum(n for _, n in chunks)
+                    prefill_tps += speed
+                else:
+                    chunks.clear()
+                progress[rid] = (processed, chunks)
+            requests.append({
+                "phase": "prefill", "prompt_processed": processed, "prompt_tokens": total,
+                "tokens_per_second": speed, "age_ms": elapsed * 1000 if elapsed is not None else None,
+            })
+        self.progress = progress
+        window = {"decode_tps": decode_tps or None, "decode_tokens": decode_tokens,
+                  "prefill_tps": prefill_tps or None, "prefill_tokens": prefill_tokens}
+        return requests, window
+
+    def snapshot(self, model, activity, now, window_s):
+        ready = bool(model.get("loaded") and not model.get("is_loading"))
+        stats = self.stats if ready else {}
+        prompt = stats.get("total_prompt_tokens")
+        cached = stats.get("total_cached_tokens")
+        processed = max(0, prompt - cached) if prompt is not None and cached is not None else None
+        live = activity or {}
+        requests, window = self.live_requests(live if ready else {}, now, window_s)
+        return {
+            "runtime": "omlx", "ready": ready,
+            "context": count(model.get("max_context_window")) or count(model.get("model_context_length")),
+            "native": {
+                "engine_type": model.get("engine_type") if isinstance(model.get("engine_type"), str) else None,
+                "max_tokens": count(model.get("max_tokens")),
+                "loading_elapsed_seconds": number(live.get("loading_elapsed_seconds")),
+                "loading_remaining_seconds_estimate": number(live.get("loading_remaining_seconds_estimate")),
+                "activity_available": activity is not None,
+            },
+            "scheduler": {
+                "active": count(live.get("active_requests")), "queued": count(live.get("waiting_requests")),
+                "decoding": sum(r["phase"] == "decode" for r in requests) if activity is not None else None,
+                "prefilling": sum(r["phase"] == "prefill" for r in requests) if activity is not None else None,
+            },
+            "requests": {"completed": stats.get("total_requests")},
+            "active_requests": requests, "window": window,
+            "decode": {"output_tokens": stats.get("total_completion_tokens"),
+                       "tokens_per_second": stats.get("avg_generation_tps")},
+            "prefill": {"input_tokens": processed, "tokens_per_second": stats.get("avg_prefill_tps")},
+            "cache": {"prompt_tokens": prompt, "reused_tokens": cached,
+                      "token_hit_rate": cached / prompt if prompt and cached is not None else None},
+            "memory": {"current_bytes": number(model.get("actual_size")) or None,
+                       "estimated_bytes": number(model.get("estimated_size")) or None},
+        }
+
+
+def native_models(models, model_settings, engines):
+    seen = {eng["model"] for eng in engines}
+    for model in models:
+        mid = model["id"]
+        # GGUF uses an external engine even before oMLX sets external_engine.
+        if mid in seen or model.get("model_format") == "gguf":
+            continue
+        external = model.get("external_engine")
+        if model.get("is_loading") or "external_engine" not in model:
+            settings = model_settings.get(mid)
+            if isinstance(settings, dict):
+                external = external or settings.get("external_engine")
+        if external and external != "omlx":
+            continue
+        seen.add(mid)
+        yield model
+
+
 # --------------------------------------------------------------------------- #
 # 渲染
 # --------------------------------------------------------------------------- #
@@ -666,6 +828,20 @@ def render_engine(eng: dict, now: float) -> list[str]:
         return lines
 
     st = eng["snap"]
+    if st.get("runtime") == "omlx":
+        mem = st["memory"]
+        native = st["native"]
+        state = "加载中" if not st["ready"] else ("已加载" if native["activity_available"] else "活动数据不可用")
+        lines.append(f"{bold(cyan('■ ' + model))}  oMLX Runtime · {native['engine_type'] or '—'} · {port}  {state}")
+        lines.append(f"  上下文 {fmt_int(st['context'])}  最大输出 {fmt_int(native['max_tokens'])}  "
+                     f"内存 {fmt_gb(mem['current_bytes'])}  估算大小 {fmt_gb(mem['estimated_bytes'])}")
+        for name in ("decode", "prefill"):
+            rate = st["window"][name + "_tps"]
+            avg = st[name]["tokens_per_second"]
+            lines.append(f"  {name.title():<8} 实时 {fmt_tps(rate)} t/s  会话平均 {fmt_tps(avg)} t/s")
+        lines.append(f"  进行中 {fmt_int(st['scheduler']['active'])}  排队 {fmt_int(st['scheduler']['queued'])}  "
+                     f"会话完成 {fmt_int(st['requests']['completed'])}  缓存命中 {fmt_pct(st['cache']['token_hit_rate'])}")
+        return lines
     acc_rate = st["acceptance"]["rate"]
     accepted_color = green if acc_rate is not None and acc_rate >= 0.35 else (
         yellow if acc_rate is not None and acc_rate >= 0.2 else red
@@ -808,13 +984,13 @@ def render_frame(engines: list[dict], omlx_info: dict, interval: float, window_s
     now = time.time()
     head = (
         f"{bold('oMLX 实时监控')}  {dim(time.strftime('%H:%M:%S', time.localtime(now)))}  "
-        f"{dim(f'刷新 {interval:.1f}s · 窗口 {window_s:.0f}s')}  "
+        f"{dim(f'刷新 {interval:.1f}s · 采样窗口 {window_s:.0f}s')}  "
         f"{dim(f'引擎 {len(engines)}')}"
     )
     lines = [head]
     lines.append(dim("─" * 96))
     if not engines:
-        lines.append(yellow("未发现正在运行的 oMLX Splash 引擎。"))
+        lines.append(yellow("未发现正在运行的 oMLX 或 Splash 引擎。"))
         if not omlx_info.get("ok"):
             lines.append(red(f"oMLX 服务不可达: {omlx_info.get('error')}"))
         elif not omlx_info.get("loaded_ids"):
@@ -847,8 +1023,8 @@ def render_frame(engines: list[dict], omlx_info: dict, interval: float, window_s
                 f"{bold('实时等级')}  {prefix}{tier_badge(g['tier'])}  {bold(f'{score:.1f}')} 分  ·  "
                 f"{comp_txt}  {dim('(' + g.get('basis', '') + ')')}"
             )
-        lines.append(dim("评分: Draft 20% · Decode 35% · Prefill 35% · TTFT 10%  |  S+≥88 S≥74 A≥58 B≥40 C<40"))
-    lines.append(dim("数据源: Splash /status · Ctrl+C 退出"))
+        lines.append(dim("按可用指标评分 · S+≥88 S≥74 A≥58 B≥40 C<40"))
+    lines.append(dim("oMLX Live · Ctrl+C 退出"))
     return lines, now
 
 
@@ -866,17 +1042,12 @@ def print_lines(lines: list[str], clear: bool) -> None:
 # --------------------------------------------------------------------------- #
 
 def collect(base_url: str, key: str | None, model_settings: dict,
-            trackers: dict[str, EngineTracker], window_s: float) -> tuple[list[dict], dict]:
+            trackers: dict[str, EngineTracker | NativeTracker], window_s: float) -> tuple[list[dict], dict]:
     omlx_info = omlx_loaded_models(base_url, key)
     loaded_ids = omlx_info.get("loaded_ids") or []
     engines = discover_splash_engines(loaded_ids, model_settings)
 
-    # 清理已消失引擎的 tracker
     alive = {f"{e['pid']}:{e['port']}" for e in engines}
-    for k in list(trackers.keys()):
-        if k not in alive:
-            del trackers[k]
-
     for eng in engines:
         if eng.get("error"):
             continue
@@ -890,6 +1061,26 @@ def collect(base_url: str, key: str | None, model_settings: dict,
         eng["tracker"] = tracker
         eng["grade"] = compute_live_grade(snap)
 
+    models = list(native_models(omlx_info["loaded"], model_settings, engines))
+    if models:
+        port = urlsplit(base_url).port or 80
+        activity = native_activity(base_url, key)
+        now = time.monotonic()
+        for model in models:
+            mid = model["id"]
+            tracker_key = f"omlx:{port}:{mid}"
+            alive.add(tracker_key)
+            if tracker_key not in trackers:
+                trackers[tracker_key] = NativeTracker()
+            tracker = trackers[tracker_key]
+            # Bound time spent on per-model statistics on a slow server.
+            if model.get("loaded") and not model.get("is_loading") and time.monotonic() - now < 2:
+                tracker.refresh_stats(base_url, key, mid, now)
+            snap = tracker.snapshot(model, activity.get(mid), now, window_s)
+            engines.append({"model": mid, "port": port, "snap": snap, "grade": compute_live_grade(snap)})
+
+    for expired in trackers.keys() - alive:
+        del trackers[expired]
     return engines, omlx_info
 
 
@@ -898,6 +1089,7 @@ def build_json(engines: list[dict], omlx_info: dict, now: float) -> dict:
     for eng in engines:
         if eng.get("error"):
             out_engines.append({
+                "runtime": "splash",
                 "model": eng.get("model"),
                 "port": eng.get("port"),
                 "pid": eng.get("pid"),
@@ -906,6 +1098,8 @@ def build_json(engines: list[dict], omlx_info: dict, now: float) -> dict:
             continue
         st = eng["snap"]
         out_engines.append({
+            "runtime": st.get("runtime", "splash"),
+            "native": st.get("native"),
             "model": eng.get("model"),
             "live_grade": eng.get("grade"),
             "splash_model": eng.get("splash_model"),
@@ -914,7 +1108,7 @@ def build_json(engines: list[dict], omlx_info: dict, now: float) -> dict:
             "pid": eng.get("pid"),
             "ready": st["ready"],
             "context_tokens": st["context"],
-            "draft_acceptance": {
+            "draft_acceptance": None if st.get("runtime") == "omlx" else {
                 "cumulative_rate": st["acceptance"]["rate"],
                 "drafted_tokens": st["acceptance"]["drafted"],
                 "accepted_tokens": st["acceptance"]["accepted"],
@@ -932,8 +1126,8 @@ def build_json(engines: list[dict], omlx_info: dict, now: float) -> dict:
                 "window_tps": (st.get("window") or {}).get("decode_tps"),
                 "window_tok_per_cycle": (st.get("window") or {}).get("tok_per_cycle"),
             },
-            "ttft_ms": st["ttft_ms"],
-            "itl_ms": st["itl_ms"],
+            "ttft_ms": st.get("ttft_ms"),
+            "itl_ms": st.get("itl_ms"),
             "scheduler": st["scheduler"],
             "requests": st["requests"],
             "active_requests": st["active_requests"],
@@ -980,7 +1174,7 @@ def main() -> int:
 
     base_url, key = read_omlx_config()
     model_settings = read_model_settings()
-    trackers: dict[str, EngineTracker] = {}
+    trackers: dict[str, EngineTracker | NativeTracker] = {}
 
     live = not args.once and (sys.stdout.isatty() or args.watch) and not args.json
     json_live = args.json and args.watch and not args.once

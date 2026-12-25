@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "Resources/omlx-live"))
 
@@ -72,6 +73,157 @@ class PrefillTests(unittest.TestCase):
         reset = self.sample(6, 200, 100)
         self.assertIsNone(reset["window"])
         self.assertIsNone(cli["compute_live_grade"](reset)["score"])
+
+
+class NativeRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.collect = cli["collect"]
+        self.trackers = {}
+        self.model = {"id": "Demo/Test + γ", "loaded": True, "engine_type": "vlm",
+                      "external_engine": None, "max_context_window": 32768, "max_tokens": 4096,
+                      "actual_size": 2000000, "estimated_size": 2200000, "model_path": "private-path"}
+        self.models = [self.model]
+        self.live = {"id": self.model["id"], "active_requests": 1, "waiting_requests": 2,
+                     "generating": [{"request_id": "private-id", "generated_tokens": 65, "prompt_tokens": 100,
+                                     "tokens_per_second": 120, "elapsed_seconds": 0.5, "prompt": "private-text"}]}
+        self.activity = [self.live]
+        self.stats = {"total_requests": 0, "total_prompt_tokens": 0, "total_completion_tokens": 0,
+                      "total_cached_tokens": 0, "avg_generation_tps": 0, "avg_prefill_tps": 0}
+        self.urls = []
+        self.splash = []
+        self.settings = {}
+        self.now = 1
+
+    def get(self, url, key, timeout):
+        u = urlsplit(url)
+        self.urls.append(u)
+        if u.path == "/v1/models/status":
+            return {"models": self.models}
+        if u.path == "/admin/api/activity" and self.activity is not None:
+            return {"active_models": {"models": self.activity}}
+        if u.path == "/admin/api/stats" and self.stats is not None:
+            return self.stats
+        denied = urllib.error.HTTPError(url, 403, "private-error", {}, None)
+        if denied.fp is not None:
+            denied.close()
+        raise denied
+
+    def frame(self):
+        with patch.dict(self.collect.__globals__, http_json=self.get,
+                        discover_splash_engines=lambda *_: [dict(e) for e in self.splash]), \
+                patch("time.monotonic", return_value=self.now):
+            engines, info = self.collect("http://[::1]:8000", "private-key", self.settings, self.trackers, 5)
+            payload = cli["build_json"](engines, info, self.now)
+            lines, _ = cli["render_frame"](engines, info, 1, 5, self.now)
+            self.screen = "\n".join(lines)
+            self.assertNotIn("private-", json.dumps(payload, allow_nan=False) + self.screen)
+            return payload["engines"]
+
+    def test_first_request_uses_live_model_rates_and_redacts_raw_fields(self):
+        self.live["generating"].append({"generated_tokens": 5, "tokens_per_second": 40})
+        self.live["active_requests"] = 2
+        self.activity.append({"id": "different", "generating": [{"tokens_per_second": 990}]})
+        engine, = self.frame()
+        self.assertIn("oMLX Runtime", self.screen)
+        self.assertEqual(engine["runtime"], "omlx")
+        self.assertEqual(engine["native"]["engine_type"], "vlm")
+        self.assertEqual(engine["decode"]["window_tps"], 160)
+        self.assertEqual(engine["live_grade"]["components"], {"decode": 88})
+        self.assertEqual(engine["active_requests"][0]["age_ms"], 500)
+        self.assertEqual(engine["scheduler"], {"active": 2, "queued": 2, "prefilling": 0, "decoding": 2})
+        self.assertEqual(engine["requests"]["completed"], 0)
+        self.assertEqual(engine["context_tokens"], 32768)
+        self.assertEqual(engine["native"]["max_tokens"], 4096)
+        self.assertEqual(engine["memory"]["current_bytes"], 2000000)
+        self.assertIsNone(engine["draft_acceptance"])
+        self.assertIsNone(engine["ttft_ms"])
+        self.assertEqual(parse_qs(self.urls[-1].query), {"model": [self.model["id"]], "scope": ["session"]})
+
+    def test_session_totals_are_cached_separately_and_never_used_as_live(self):
+        self.frame()
+        self.activity = [{"id": self.model["id"], "active_requests": 0, "waiting_requests": 0}]
+        self.stats.update(total_requests=1, total_prompt_tokens=400, total_cached_tokens=100,
+                          total_completion_tokens=200, avg_generation_tps=133, avg_prefill_tps=1800)
+        self.now = 3
+        self.assertEqual(self.frame()[0]["requests"]["completed"], 0)
+        self.now = 6
+        engine, = self.frame()
+        self.assertEqual(sum(u.path == "/admin/api/stats" for u in self.urls), 2)
+        self.assertEqual(engine["cache"]["token_hit_rate"], .25)
+        self.assertEqual(engine["prefill"]["input_tokens"], 300)
+        self.assertEqual(engine["decode"]["tokens_per_second"], 133)
+        self.assertIsNone(engine["decode"]["window_tps"])
+        self.assertIsNone(engine["prefill"]["window_tps"])
+        self.assertIsNone(engine["live_grade"]["score"])
+        self.models = []
+        self.assertEqual(self.frame(), [])
+        self.assertFalse(self.trackers)
+
+    def test_prefill_progress_stops_on_repeated_chunk_and_resets_across_requests(self):
+        row = {"request_id": "private-first", "processed": 80, "total": 1024, "speed": 2000, "elapsed": .2}
+        self.live["prefilling"] = [row]
+        engine, = self.frame()
+        self.assertEqual(engine["prefill"]["window_tps"], 2000)
+        self.assertNotIn("prefill", engine["live_grade"]["components"])
+        self.now += 1
+        row["processed"] = 140
+        self.assertIn("prefill", self.frame()[0]["live_grade"]["components"])
+        self.now += 1
+        quiet, = self.frame()
+        self.assertIsNone(quiet["prefill"]["window_tps"])
+        self.assertNotIn("prefill", quiet["live_grade"]["components"])
+        self.assertIsNone(quiet["active_requests"][-1]["tokens_per_second"])
+        row["processed"] = 230
+        self.assertNotIn("prefill", self.frame()[0]["live_grade"]["components"])
+        row.update(request_id="private-next", processed=100)
+        self.assertNotIn("prefill", self.frame()[0]["live_grade"]["components"])
+        self.now += 6
+        row.update(processed=160)
+        self.assertNotIn("prefill", self.frame()[0]["live_grade"]["components"])
+        self.live.pop("prefilling")
+        self.assertIsNone(self.frame()[0]["prefill"]["window_tps"])
+
+    def test_loading_and_partial_permissions_show_model_without_fake_counters(self):
+        self.model.update(loaded=False, is_loading=True, actual_size=None)
+        self.live.update(loading_elapsed_seconds=1.5, loading_remaining_seconds_estimate=2.0)
+        loading, = self.frame()
+        self.assertFalse(loading["ready"])
+        self.assertEqual(loading["native"]["loading_elapsed_seconds"], 1.5)
+        self.assertEqual(loading["memory"], {"current_bytes": None, "estimated_bytes": 2200000})
+        self.assertIsNone(loading["decode"]["window_tps"])
+        self.assertFalse(any(u.path == "/admin/api/stats" for u in self.urls))
+        self.model.update(loaded=True, is_loading=False)
+        self.stats = None
+        self.assertEqual(self.frame()[0]["decode"]["window_tps"], 120)
+        self.activity = None
+        restricted, = self.frame()
+        self.assertFalse(restricted["native"]["activity_available"])
+        self.assertIsNone(restricted["scheduler"]["active"])
+        self.assertIsNone(restricted["requests"]["completed"])
+        self.assertIsNone(restricted["decode"]["window_tps"])
+        self.assertIsNone(restricted["live_grade"]["score"])
+        self.assertEqual(restricted["context_tokens"], 32768)
+
+    def test_mixed_models_exclude_profiles_helpers_and_splash(self):
+        self.splash = [{"model": "SplashDemo", "pid": 1, "port": 9000, "status": {"ready": True}}]
+        self.models.extend([
+            {"id": "SplashDemo", "loaded": True}, {"id": "external", "loaded": True, "external_engine": "splash"},
+            {"id": "loading", "is_loading": True}, {"id": "profile", "loaded": True, "source_model_id": self.model["id"]},
+            {"id": "helper", "loaded": True, "is_helper": True}, {"id": "other", "loaded": True},
+            {"id": "converter", "engine_type": "markitdown", "loaded": True},
+            {"id": "loadingGGUF", "model_format": "gguf", "is_loading": True},
+        ])
+        self.settings = {"loading": {"external_engine": "splash"}}
+        self.activity.append({"id": "other", "generating": [{"generated_tokens": 12, "tokens_per_second": 35}]})
+        engines = self.frame()
+        self.assertEqual([e["runtime"] for e in engines], ["splash", "omlx", "omlx"])
+        self.assertEqual([e["decode"]["window_tps"] for e in engines], [None, 120, 35])
+        self.assertEqual(len(self.trackers), 3)
+        self.assertEqual(sum(u.path == "/admin/api/activity" for u in self.urls), 1)
+        self.models = [{"id": "SplashDemo", "loaded": True, "external_engine": "splash"}]
+        self.urls.clear()
+        self.assertEqual(self.frame()[0]["runtime"], "splash")
+        self.assertEqual([u.path for u in self.urls], ["/v1/models/status"])
 
 
 class LocalOnlyTests(unittest.TestCase):

@@ -32,7 +32,10 @@ package struct Snapshot: Decodable, Sendable {
 package struct Engine: Decodable, Sendable, Identifiable {
     package let model: String
     package let draftModel: String?
-    package let pid, port: Int
+    package let pid: Int?
+    package let port: Int
+    package let runtime: String?
+    package let native: Native?
     package let ready: Bool?
     package let contextTokens: Int?
     private let error: String?
@@ -46,14 +49,32 @@ package struct Engine: Decodable, Sendable, Identifiable {
     package let cache: Cache?
     package let memory: Memory?
 
-    package var id: String { "\(pid):\(port)" }
+    package var isNative: Bool { runtime == "omlx" }
+    package var runtimeName: String { isNative ? "oMLX" : "Splash" }
+    package var id: String {
+        if !isNative, let pid { return "\(pid):\(port)" }
+        return "\(runtimeName):\(port):\(model)"
+    }
+    package var metrics: [Metric] { isNative ? [.decode, .prefill] : Metric.allCases }
+    package var loadingTime: String? {
+        guard ready == false, let elapsed = native?.loadingElapsedSeconds else { return nil }
+        var label = "已用 " + Format.number(elapsed) + " 秒"
+        if let remaining = native?.loadingRemainingSecondsEstimate {
+            label += " · 预计剩余 " + Format.number(remaining) + " 秒"
+        }
+        return label
+    }
     package var unavailable: Bool { error != nil }
     package var decoding: Bool { (scheduler?.decoding ?? 0) > 0 || activeRequests?.contains { $0.phase == "decode" } == true }
     package var prefilling: Bool { (scheduler?.prefilling ?? 0) > 0 || activeRequests?.contains { $0.phase == "prefill" } == true }
-    package var activeCount: Int { max(activeRequests?.count ?? 0, (scheduler?.decoding ?? 0) + (scheduler?.prefilling ?? 0)) }
+    package var activeCount: Int {
+        max(scheduler?.active ?? 0, activeRequests?.count ?? 0, (scheduler?.decoding ?? 0) + (scheduler?.prefilling ?? 0))
+    }
+    package var activeLabel: String { native?.activityAvailable == false ? "—" : Format.count(activeCount) }
     package var state: String {
         if unavailable { return "读取失败" }
         if ready == false { return "加载中" }
+        if native?.activityAvailable == false { return "活动不可用" }
         if decoding { return "生成中" }
         if prefilling { return "预填充" }
         if activeCount > 0 { return "处理中" }
@@ -63,7 +84,7 @@ package struct Engine: Decodable, Sendable, Identifiable {
 
     fileprivate var priority: Int {
         if unavailable { return -1 }
-        if ready == false { return 0 }
+        if ready == false { return isNative ? 2 : 0 }
         if decoding { return 5 }
         if prefilling { return 4 }
         if activeCount > 0 || (scheduler?.queued ?? 0) > 0 { return 3 }
@@ -71,6 +92,12 @@ package struct Engine: Decodable, Sendable, Identifiable {
         return 1
     }
 
+    package struct Native: Decodable, Sendable {
+        package let engineType: String?
+        package let maxTokens: Int?
+        package let loadingElapsedSeconds, loadingRemainingSecondsEstimate: Double?
+        package let activityAvailable: Bool?
+    }
     package struct Grade: Decodable, Sendable {
         package let tier: String
         package let score: Double?
@@ -106,18 +133,18 @@ package struct Engine: Decodable, Sendable, Identifiable {
         package let submitted, completed, failed: Int?
     }
     package struct Scheduler: Decodable, Sendable {
-        package let prefilling, decoding, queued, waitingResources: Int?
+        package let active, prefilling, decoding, queued, waitingResources: Int?
     }
     package struct ActiveRequest: Decodable, Sendable {
         package let phase: String?
         package let generatedTokens, promptProcessed, promptTokens, maxNewTokens: Int?
-        package let ageMs: Double?
+        package let ageMs, tokensPerSecond: Double?
     }
     package struct Cache: Decodable, Sendable {
         package let tokenHitRate: Double?
         package let reusedTokens, promptTokens: Int?
     }
     package struct Memory: Decodable, Sendable {
-        package let currentBytes, limitBytes, peakBytes: Double?
+        package let currentBytes, estimatedBytes, limitBytes, peakBytes: Double?
     }
 }

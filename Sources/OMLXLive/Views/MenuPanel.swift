@@ -17,17 +17,26 @@ struct MenuPanel: View {
             }
             if let engine = store.engine, !engine.unavailable {
                 HStack(spacing: 10) {
-                    GradeView(grade: engine.liveGrade, compact: true)
+                    GradeView(grade: engine.liveGrade, compact: true, native: engine.isNative)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(engine.model).font(.system(size: 13, weight: .medium))
-                            .lineLimit(1).truncationMode(.middle).help(engine.model)
-                        HStack {
+                        HStack(spacing: 6) {
+                            Text(engine.runtimeName).font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.mintInk).padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(Color.mintInk.opacity(0.1), in: RoundedRectangle(cornerRadius: 4)).fixedSize()
+                            Text(engine.model).font(.system(size: 13, weight: .medium))
+                                .lineLimit(1).truncationMode(.middle).help(engine.model)
+                        }
+                        HStack(spacing: 6) {
                             Text(engine.state).foregroundStyle(Color.mintInk)
                             if let score = engine.liveGrade?.score {
                                 Text(Format.number(score) + " 分").foregroundStyle(.secondary)
                             }
-                            Text("进行中 \(engine.activeCount) · 排队 \(engine.scheduler?.queued ?? 0)").foregroundStyle(.secondary)
-                        }.font(.caption).monospacedDigit()
+                            if let loading = engine.loadingTime {
+                                Text(loading).foregroundStyle(.secondary)
+                            } else if engine.native?.activityAvailable != false {
+                                Text("进行中 \(engine.activeLabel) · 排队 \(Format.count(engine.scheduler?.queued))").foregroundStyle(.secondary)
+                            }
+                        }.font(.caption).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
                     }
                     Spacer(minLength: 0)
                     EnginePicker(store: store)
@@ -35,12 +44,20 @@ struct MenuPanel: View {
                 Rates(engine: engine, selection: $selected, compact: true)
                 Trend(metric: selected, samples: store.history.series[engine.id] ?? [], interval: store.interval, compact: true)
                 HStack {
-                    Text("TTFT  " + Format.ms(engine.ttftMs?.median))
+                    if engine.isNative {
+                        Text("上下文  " + Format.count(engine.contextTokens))
+                    } else {
+                        Text("TTFT  " + Format.ms(engine.ttftMs?.median))
+                    }
                     Spacer()
                     Text("缓存  " + Format.percent(engine.cache?.tokenHitRate))
                     Spacer()
-                    Text("内存  " + Format.memory(engine.memory?.currentBytes))
-                }.font(.system(size: 11.5)).foregroundStyle(.secondary).monospacedDigit()
+                    if engine.isNative, engine.memory?.currentBytes == nil {
+                        Text("估算  " + Format.memory(engine.memory?.estimatedBytes))
+                    } else {
+                        Text("内存  " + Format.memory(engine.memory?.currentBytes))
+                    }
+                }.font(.system(size: 11.5)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
             } else {
                 Standby(store: store, compact: true)
                 EnginePicker(store: store)

@@ -44,7 +44,7 @@ struct Dashboard: View {
                 Text("关闭窗口后仍在菜单栏运行")
                 Spacer()
                 if let frame = store.frame {
-                    Text("每 \(store.interval) 秒刷新   ·   5 秒窗口   ·   ")
+                    Text("每 \(store.interval) 秒刷新   ·   " + (store.engine?.isNative == true ? "oMLX 实时活动   ·   " : "5 秒窗口   ·   "))
                     Text(Date(timeIntervalSince1970: frame.timestamp), format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
                         .monospacedDigit()
                 } else { Text(store.badge) }

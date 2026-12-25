@@ -52,9 +52,9 @@ final class Monitor {
     }
 
     var message: (title: String, detail: String) {
-        if paused { return ("已暂停监控", "恢复采集后会重新计算 5 秒窗口。") }
+        if paused { return ("已暂停监控", "恢复后会重新采集实时指标。") }
         if let failure { return ("暂时无法采集", failure) }
-        guard let frame else { return ("正在连接 oMLX", "正在查找本机运行的 Splash 引擎。") }
+        guard let frame else { return ("正在连接 oMLX", "正在查找本机的 oMLX 和 Splash 引擎。") }
         if engine?.unavailable == true {
             return ("无法读取引擎状态", "请检查 Splash 引擎是否就绪，App 会自动重试。")
         }
@@ -63,9 +63,9 @@ final class Monitor {
             return ("oMLX 未连接", "请确认本机 oMLX 服务已启动。监控会自动重连。")
         }
         if let loaded = frame.omlx.loadedModels, !loaded.isEmpty {
-            return ("未检测到 Splash 引擎", "已加载 " + loaded.joined(separator: "、"))
+            return ("暂时无法读取运行时", "已加载 " + loaded.joined(separator: "、"))
         }
-        return ("等待模型加载", "加载 Splash 模型后，实时速度和等级会自动显示。")
+        return ("等待模型加载", "加载 oMLX 或 Splash 模型后，实时速度和等级会自动显示。")
     }
 
     var barDecode: String? {

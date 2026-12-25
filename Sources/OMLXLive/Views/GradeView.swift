@@ -4,6 +4,7 @@ import LiveCore
 struct GradeView: View {
     let grade: Engine.Grade?
     var compact = false
+    var native = false
     @State private var showing = false
     var color: Color {
         switch grade?.tier {
@@ -34,10 +35,11 @@ struct GradeView: View {
         }.buttonStyle(.plain).help("查看等级评分明细")
         .popover(isPresented: $showing) {
             VStack(alignment: .leading, spacing: 11) {
-                Text("实时评分  ·  " + (grade?.basis ?? "待采样")).font(.headline)
+                Text("实时评分  ·  " + (native ? "oMLX Runtime" : (grade?.basis ?? "待采样"))).font(.headline)
                 Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
                     GridRow { Text("指标"); Text("基础权重"); Text("得分") }.foregroundStyle(.secondary)
-                    ForEach([("Draft","20%"),("Decode","35%"),("Prefill","35%"),("TTFT","10%")], id: \.0) { key, weight in
+                    ForEach(native ? [("Decode","50%"),("Prefill","50%")] :
+                        [("Draft","20%"),("Decode","35%"),("Prefill","35%"),("TTFT","10%")], id: \.0) { key, weight in
                         GridRow { Text(key); Text(weight); Text(Format.number(grade?.components?[key.lowercased()])) }
                     }
                 }.monospacedDigit()
