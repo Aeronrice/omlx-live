@@ -33,7 +33,8 @@ package enum Format {
 
     package static func decodeSpeed(_ value: Double?) -> String {
         guard let value, value.isFinite, value >= 0 else { return "— t/s" }
-        if value >= 1000 { return number(value / 1000) + "k t/s" }
-        return number(value, value < 10 ? 1 : 0) + " t/s"
+        if value >= 1000 { return number(value / 1000) + "K t/s" }
+        // Keep the integer display within three digits until the K threshold.
+        return number(min(value, 999), value < 10 ? 1 : 0) + " t/s"
     }
 }

@@ -4,6 +4,30 @@ import LiveCore
 @testable import OMLXLive
 
 @MainActor
+@Test func menuSpeedKeepsUnitAlignedAcrossDigitChanges() {
+    let button = NSButton(frame: NSRect(x: 0, y: 0, width: MenuBarLabel.length, height: 24))
+    button.image = LiveLogo.menuIcon()
+    let reference = ceil(("999 t/s" as NSString).size(withAttributes: [.font: MenuBarLabel.font]).width)
+    #expect(MenuBarLabel.length == reference + 14)
+    let values: [Double?] = [nil, 4.2, 9.99, 10, 60, 99.4, 99.6, 101, 999, 999.9, 1000, 999, 1250, 99_900, 99]
+    for value in values {
+        let speed = Format.decodeSpeed(value)
+        MenuBarLabel.apply(speed: speed, badge: "生成中", to: button)
+        let title = button.attributedTitle
+        #expect(button.imagePosition == .noImage)
+        #expect(title.string.trimmingCharacters(in: .whitespaces) == speed)
+        #expect(abs(title.size().width - reference) < 0.01)
+        #expect(title.attribute(.expansion, at: title.length - 1, effectiveRange: nil) == nil)
+    }
+    for badge in ["待机", "加载中", "认证失败", "离线"] {
+        MenuBarLabel.apply(speed: nil, badge: badge, to: button)
+        #expect(button.title == badge)
+        #expect(button.frame.width == MenuBarLabel.length)
+        #expect(button.imagePosition == (badge.count == 2 ? .imageLeading : .noImage))
+    }
+}
+
+@MainActor
 @Test func prefillStopsOnFirstQuietPoll() throws {
     let store = Monitor(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     defer { store.stop() }

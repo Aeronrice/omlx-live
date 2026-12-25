@@ -4,8 +4,47 @@ import LiveCore
 import OSLog
 
 @MainActor
+enum MenuBarLabel {
+    static let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+    private static let numberWidth = ("999" as NSString).size(withAttributes: [.font: font]).width
+    private static let textWidth = ceil(("999 t/s" as NSString).size(withAttributes: [.font: font]).width)
+    static let length = textWidth + 14
+
+    static func speedTitle(_ speed: String) -> NSAttributedString {
+        let title = NSMutableAttributedString(string: " " + speed, attributes: [.font: font])
+        // Fit wider readings such as 1.0K in the same three-digit field.
+        // AppKit represents horizontal expansion as the log of the scale.
+        if let number = speed.split(separator: " ").first {
+            let range = NSRange(location: 1, length: number.utf16.count)
+            let width = title.attributedSubstring(from: range).size().width
+            if width > numberWidth {
+                title.addAttribute(.expansion, value: log(numberWidth / width), range: range)
+            }
+        }
+        // The status button centers its title. Pad the left to keep t/s fixed.
+        title.addAttribute(.kern, value: textWidth - title.size().width, range: NSRange(location: 0, length: 1))
+        return title
+    }
+
+    static func apply(speed: String?, badge: String, to button: NSButton) {
+        let label = speed.map(speedTitle) ?? NSAttributedString(string: badge, attributes: [.font: font])
+        // Leave room for the status button's edge insets and icon spacing.
+        let showLogo = speed == nil && label.size().width + (button.image?.size.width ?? 0) + 12 <= length
+        let position: NSControl.ImagePosition = showLogo ? .imageLeading : .noImage
+        guard button.imagePosition != position || button.title != label.string else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            if button.imagePosition != position { button.imagePosition = position }
+            button.attributedTitle = label
+        }
+        button.setAccessibilityLabel("oMLX Live，" + (speed.map { "解码速度 " + $0 } ?? badge))
+    }
+}
+
+@MainActor
 final class MenuBar: NSObject {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let item = NSStatusBar.system.statusItem(withLength: MenuBarLabel.length)
     private let panel = NSPopover()
     private let store: Monitor
     private let open: () -> Void
@@ -20,7 +59,7 @@ final class MenuBar: NSObject {
         if let button = item.button {
             button.image = LiveLogo.menuIcon()
             button.imageScaling = .scaleProportionallyDown
-            button.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+            button.font = MenuBarLabel.font
             button.toolTip = "oMLX Live · 点击查看详情"
             button.target = self
             button.action = #selector(toggle)
@@ -37,11 +76,7 @@ final class MenuBar: NSObject {
 
     private func update() {
         guard let button = item.button else { return }
-        let speed = store.barDecode
-        let title = speed ?? store.badge
-        if button.title != title { button.title = title }
-        button.imagePosition = speed == nil ? .imageLeading : .noImage
-        button.setAccessibilityLabel("oMLX Live，" + (speed == nil ? title : "解码速度 " + title))
+        MenuBarLabel.apply(speed: store.barDecode, badge: store.badge, to: button)
     }
 
     @objc private func showWindow() {
