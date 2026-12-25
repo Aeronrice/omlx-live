@@ -1,22 +1,22 @@
 # oMLX Live
 
-**在 Mac 菜单栏看本地模型每秒生成多少 Token。** 点击速度或待机图标，查看等级、首字延迟、草稿接受率、缓存命中率和内存占用。关掉窗口，监控继续运行。
+**在 Mac 菜单栏看本地模型每秒生成多少 Token。** 点击速度或待机图标，查看运行时、等级、预填充、缓存和内存。关掉窗口，监控继续运行。
 
 [下载 macOS 版](https://github.com/Aeronrice/omlx-live/releases/latest) · [English](README.en.md) · [隐私说明](PRIVACY.md) · [更新记录](CHANGELOG.md)
 
 [![macOS CI](https://github.com/Aeronrice/omlx-live/actions/workflows/ci.yml/badge.svg)](https://github.com/Aeronrice/omlx-live/actions/workflows/ci.yml)
 
-![oMLX Live 实时监控面板，展示模拟引擎的解码、预填充、草稿接受率和延迟](docs/monitor.png)
+![原生 oMLX Runtime 的请求进度、实时速度和会话统计](docs/native.png)
 
 *界面预览由自动化测试使用合成数据生成。示例数值仅用于展示。*
 
 ## 开始使用
 
-需要 **Apple 芯片 Mac、macOS 14 或更高版本、Python 3.9+** 和正在本机运行的 oMLX。实时指标依赖 oMLX 启动的 Splash 引擎及其状态接口。此项目是独立监控工具，界面为简体中文。应用不包含模型或推理服务。
+需要 **Apple 芯片 Mac、macOS 14 或更高版本、Python 3.9+** 和正在本机运行的 oMLX。应用不包含模型或推理服务。1.1.1 支持原生 oMLX Runtime 和由 oMLX 启动的 Splash 引擎。
 
-1. 从 [v1.1.0](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.0) 下载 [macOS 安装包](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.0/oMLX-Live-v1.1.0-macOS-arm64.zip) 和 [SHA256SUMS.txt](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.0/SHA256SUMS.txt)，放在同一文件夹。
+1. 从 [v1.1.1](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.1) 下载 [macOS 安装包](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.1/oMLX-Live-v1.1.1-macOS-arm64.zip) 和 [SHA256SUMS.txt](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.1/SHA256SUMS.txt)，放在同一文件夹。
 2. 在该文件夹运行 `shasum -a 256 -c SHA256SUMS.txt`，确认结果为 `OK`，再解压并将应用移到「应用程序」。
-3. 启动 oMLX Live。加载 Splash 模型并发出请求后，菜单栏只显示解码速度。模型卸载后，点击「待机」查看上一轮的等级分布和累计用量。
+3. 启动 oMLX Live。在 oMLX 加载模型并发出请求后，菜单栏只显示解码速度。模型卸载后，点击「待机」查看上一轮的等级分布和累计用量。
 
 > 下载包采用 ad hoc 签名，未经 Apple Developer ID 签名或公证。macOS 可能阻止打开。可在审阅源码后[本地构建](#从源码构建)。请保留系统安全设置，参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。
 
@@ -24,18 +24,23 @@
 
 | 显示示例 | 含义 |
 | --- | --- |
-| `122 t/s` | 近 5 秒解码速度约 122 Token/s |
+| `122 t/s` | 所选模型的解码速度约 122 Token/s |
+| `1.0K t/s` | 达到 1,000 Token/s 后用 K 表示千位，菜单栏仍按 `999 t/s` 的宽度显示 |
 | `— t/s` | 暂无解码样本，点击可查看预填充进度等详情 |
 | `待机` | 服务在线，等待模型加载 |
-| `已加载` | 已有模型，但暂未检测到可读取的 Splash 引擎 |
+| `加载中` | 正在加载原生模型，点击可查看 oMLX 提供的耗时和估算大小 |
+| `已加载` | 已有模型，暂未检测到可读取的引擎 |
 | `离线` | 无法连接本机 oMLX 服务，监控会继续重试 |
 
 - **点击菜单栏**打开小面板，右键可暂停、重连或退出。齿轮菜单支持选择 1、2、3 秒刷新间隔。
 - **待机点阵图**显示上一次从加载到卸载期间所选引擎的等级触发次数。首次有效评级、等级切换和空闲后再次评级各计一次。连续相同等级只计一次。每行右侧标有准确次数，数量较大时点的刻度会自动调整。没有有效评级的轮次会保留上一次记录。
-- **点击 Decode、Prefill 或 Draft** 切换 60 秒趋势图。Decode 和 Draft 在窗口样本不足时显示「累计」。
-- **Prefill** 只统计近 5 秒内连续新增的输入 token 和预填充耗时。某次刷新没有有效增量时，实时速度显示「—」，曲线留空，下一次从新样本开始计算。连续新增至少 128 个 token 才参与本次评分。
-- **点击等级**查看评分。Draft、Decode、Prefill、首字延迟 TTFT 分别占 20%、35%、35%、10%。缺失项不计入分母，分数是便于观察变化的启发式指标。
+- **原生 oMLX Runtime** 按模型汇总进行中请求的 Decode 和 Prefill 速度。点击卡片切换 60 秒趋势。会话均速和缓存命中率来自本次服务启动后该模型已完成的请求，约每 5 秒更新，不参与实时评级。两次刷新之间完成的短请求可能只反映在会话统计中。
+- **Splash** 使用引擎的 5 秒采样窗口，可切换 Decode、Prefill 和 Draft 三张卡片。窗口样本不足时 Decode 和 Draft 卡片会标明「累计」。
+- **Prefill** 在本次刷新没有有效进度时显示「—」，曲线留空，下一次从新样本开始计算。近 5 秒内连续新增至少 128 个 Token 才参与本次评分。
+- **点击等级**查看评分。原生 oMLX 的 Decode 和 Prefill 各占 50%。Splash 的 Draft、Decode、Prefill 和首字延迟 TTFT 分别占 20%、35%、35%、10%。缺失项不计入分母，其余权重按比例调整。
 - **多引擎**默认优先跟随正在生成内容的引擎，也可手动固定到一个引擎。
+
+![Splash 运行时的解码、预填充、草稿接受率和延迟，使用合成数据](docs/monitor.png)
 
 在应用窗口按 `⌘L` 打开菜单栏小面板，`⌘P` 暂停或恢复，`⌘R` 重连，`⌘W` 关窗，`⌘Q` 退出。退出监控不影响 oMLX 服务。
 
@@ -48,13 +53,13 @@
 ```sh
 git clone https://github.com/Aeronrice/omlx-live.git
 cd omlx-live
-git switch --detach v1.1.0
+git switch --detach v1.1.1
 python3 -I -B Tests/test_collector.py
 swift test
 ./script/build_and_run.sh --verify
 ```
 
-构建脚本会启动 `dist/oMLX Live.app`。仅打包时运行 `./script/build_and_run.sh --package`，签名并校验后的 ZIP 与校验文件位于 `outputs/v1.1.0/`。
+构建脚本会启动 `dist/oMLX Live.app`。仅打包时运行 `./script/build_and_run.sh --package`，签名并校验后的 ZIP 与校验文件位于 `outputs/v1.1.1/`。
 
 ### 终端模式
 
@@ -68,7 +73,7 @@ python3 -I -B Resources/omlx-live --json --once
 ## 数据和排障
 
 - 本机的服务配置、模型配置和历史统计来自 `~/.omlx/`。采集器使用当前用户的进程信息发现 Splash，状态请求仅发往回环地址。没有云端账户、远程遥测或自动上传。详见[数据流说明](PRIVACY.md)。
-- 一直显示离线时，请检查 oMLX 是否允许通过本机回环地址连接。端口或认证信息变动后按 `⌘R`。如果只有累计统计，请确认模型使用了兼容的 Splash 引擎。
+- 一直显示离线时，请检查 oMLX 是否允许通过本机回环地址连接。端口或认证信息变动后按 `⌘R`。原生监控使用 oMLX 的模型状态、活动和分模型会话接口，已在 oMLX 0.8.9 上核对。管理接口不可用时，仍显示可读取的模型参数，缺失值显示「—」。
 - 报告问题前请先阅读[贡献指南](CONTRIBUTING.md)和[安全说明](SECURITY.md)。
 
 [MIT 许可](LICENSE) · 本项目独立于 oMLX 和 Splash。

@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.1.1](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.1) (2026-12-25)
+
+### Added
+
+- Native oMLX Runtime monitoring in the menu panel, window and CLI. View loading time, context and output limits, memory, live request speeds, queues and per-model session totals.
+- Runtime labels and separate histories for models sharing the same oMLX port. Splash keeps its own draft and latency metrics.
+
+### Changed
+
+- Only current activity contributes to native speed graphs and grades. Session averages are labeled separately. An unchanged prefill counter drops out on the first quiet poll.
+
+### Fixed
+
+- The menu bar reserves the width of `999 t/s` and switches to `1.0K t/s` at 1,000 tokens per second. The unit and neighboring icons stay in place.
+
+[Compare changes since 1.1.0](https://github.com/Aeronrice/omlx-live/compare/v1.1.0...v1.1.1)
+
 ## [1.1.0](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.0) (2026-12-23)
 
 ### Added
