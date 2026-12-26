@@ -90,6 +90,8 @@ private func active(_ speed: Double) -> String {
     #expect(compact.width == 362 && compact.height < 500)
     #expect(full.width == 696 && full.height < 750)
     if let dest = ProcessInfo.processInfo.environment["OMLX_TEST_RENDER_DIR"] {
+        let panelPNG = try #require(NSBitmapImageRep(cgImage: compact).representation(using: .png, properties: [:]))
+        try panelPNG.write(to: URL(fileURLWithPath: dest).appendingPathComponent("native-panel.png"))
         let renderer = ImageRenderer(content: detail)
         renderer.scale = 2
         let image = try #require(renderer.cgImage)

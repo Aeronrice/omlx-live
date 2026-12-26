@@ -41,8 +41,7 @@ struct MenuPanel: View {
                     Spacer(minLength: 0)
                     EnginePicker(store: store)
                 }
-                Rates(engine: engine, selection: $selected, compact: true)
-                Trend(metric: selected, samples: store.history.series[engine.id] ?? [], interval: store.interval, compact: true)
+                RatesAndTrend(store: store, engine: engine, selection: $selected, compact: true)
                 HStack {
                     if engine.isNative {
                         Text("上下文  " + Format.count(engine.contextTokens))

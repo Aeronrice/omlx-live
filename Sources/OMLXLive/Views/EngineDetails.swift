@@ -24,9 +24,7 @@ struct EngineDetails: View {
                 Spacer()
                 EnginePicker(store: store)
             }
-            Rates(engine: engine, selection: $selected)
-            Trend(metric: selected, samples: store.history.series[engine.id] ?? [], interval: store.interval)
-                .padding(13).surface()
+            RatesAndTrend(store: store, engine: engine, selection: $selected)
             HStack(alignment: .top, spacing: 18) {
                 VStack(spacing: 8) {
                     section("请求", symbol: "arrow.left.arrow.right")

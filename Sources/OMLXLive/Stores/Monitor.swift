@@ -10,7 +10,16 @@ final class Monitor {
     private(set) var lastGrades: GradeCounts
     private(set) var failure: String?
     private(set) var paused = false
-    var pinned: String? { didSet { updateBar?() } }
+    private(set) var selection: EngineSelection?
+    var pinned: String? {
+        get { selection?.id }
+        set {
+            selection = newValue.flatMap { id in
+                frame?.engines.first { $0.id == id }.map(EngineSelection.init)
+            }
+            updateBar?()
+        }
+    }
     var interval: Int {
         didSet {
             defaults.set(interval, forKey: "interval")
@@ -40,15 +49,19 @@ final class Monitor {
         interval = [1, 2, 3].contains(seconds) ? seconds : 1
     }
 
-    var engine: Engine? { frame?.select(pinned) }
+    var engine: Engine? {
+        guard let selection else { return frame?.select(nil) }
+        // A temporarily missing pin must not display or grade another model.
+        return frame?.engines.first { EngineSelection($0) == selection }
+    }
     var online: Bool { frame?.omlx.ok == true }
     var badge: String {
         if paused { return "已暂停" }
         if failure != nil { return "采集异常" }
         guard let frame else { return "连接中" }
         if !frame.omlx.ok { return frame.omlx.authFailed ? "认证失败" : "离线" }
-        if frame.engines.isEmpty { return frame.omlx.loadedModels?.isEmpty == false ? "已加载" : "待机" }
-        return engine?.state ?? "在线"
+        if let engine { return engine.state }
+        return frame.omlx.loadedModels?.isEmpty == false ? "已加载" : "待机"
     }
 
     var message: (title: String, detail: String) {
@@ -78,7 +91,7 @@ final class Monitor {
         retry?.cancel()
         failure = nil
         frame = nil
-        history = History()
+        history.interrupt()
         updateBar?()
         readUsage()
         source.start(interval: interval)
@@ -101,9 +114,11 @@ final class Monitor {
     func handle(_ event: FeedEvent) {
         switch event {
         case .frame(let snapshot):
+            retry?.cancel()
+            retry = nil
             failure = nil
             frame = snapshot
-            if let selected = pinned, !snapshot.engines.contains(where: { $0.id == selected }) { pinned = nil }
+            if let selection { self.selection = selection.resolved(in: snapshot) }
             history.record(snapshot)
             if snapshot.waitingForModel {
                 if let completed = gradeRun.finish() {
@@ -116,7 +131,7 @@ final class Monitor {
             if Date() > nextUsageCheck { readUsage() }
         case .failed(let message):
             frame = nil
-            history = History()
+            history.interrupt()
             failure = message
             retry?.cancel()
             retry = Task { [weak self] in

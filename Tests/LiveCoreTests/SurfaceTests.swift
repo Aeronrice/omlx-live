@@ -106,6 +106,8 @@ import LiveCore
     #expect(compact.width == 362 && compact.height < 500)
     #expect(full.width == 780 && full.height < 750)
     if let dest = ProcessInfo.processInfo.environment["OMLX_TEST_RENDER_DIR"] {
+        let panelPNG = try #require(NSBitmapImageRep(cgImage: compact).representation(using: .png, properties: [:]))
+        try panelPNG.write(to: URL(fileURLWithPath: dest).appendingPathComponent("splash-panel.png"))
         let sample = ImageRenderer(content: detail)
         sample.scale = 2
         let rendered = try #require(sample.cgImage)

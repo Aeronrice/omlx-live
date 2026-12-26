@@ -7,7 +7,7 @@ package struct Snapshot: Decodable, Sendable {
     package let engines: [Engine]
 
     package var waitingForModel: Bool {
-        omlx.ok && engines.isEmpty && omlx.loadedModels?.isEmpty != false
+        omlx.ok && engines.isEmpty && omlx.loadedModels?.isEmpty == true
     }
 
     package static func read(_ data: Data) throws -> Self {

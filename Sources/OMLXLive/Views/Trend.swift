@@ -1,7 +1,25 @@
 import SwiftUI
 import LiveCore
 
-struct Trend: View {
+struct RatesAndTrend: View {
+    let store: Monitor
+    let engine: Engine
+    @Binding var selection: Metric
+    var compact = false
+
+    var body: some View {
+        Rates(engine: engine, selection: $selection, compact: compact)
+        let trend = Trend(metric: selection, samples: store.history.series[engine.id] ?? [],
+                          interval: store.interval, compact: compact)
+        if compact {
+            trend
+        } else {
+            trend.padding(13).surface()
+        }
+    }
+}
+
+private struct Trend: View {
     let metric: Metric
     let samples: [Sample]
     let interval: Int
@@ -49,7 +67,7 @@ struct Trend: View {
                 }
                 var previous = 0.0
                 for sample in samples {
-                    if sample.values[metric] == nil || sample.time - previous > Double(interval) + 1.5 {
+                    if sample.startsSegment || sample.values[metric] == nil || sample.time - previous > Double(interval) + 1.5 {
                         plot(segment, into: &context)
                         segment = []
                     }
@@ -85,7 +103,7 @@ struct Trend: View {
     }
 }
 
-struct Rates: View {
+private struct Rates: View {
     let engine: Engine
     @Binding var selection: Metric
     var compact = false

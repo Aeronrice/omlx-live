@@ -48,11 +48,15 @@ struct OptionsMenu: View {
 struct EnginePicker: View {
     @Bindable var store: Monitor
     var body: some View {
-        if let engines = store.frame?.engines, engines.count > 1 {
+        let missing = store.engine == nil ? store.selection : nil
+        if let engines = store.frame?.engines, engines.count > 1 || (missing != nil && !engines.isEmpty) {
             Menu {
                 Picker("选择引擎", selection: $store.pinned) {
                     Text("自动跟随活跃引擎").tag(String?.none)
                     Divider()
+                    if let missing {
+                        Text(missing.model).tag(Optional(missing.id)).disabled(true)
+                    }
                     ForEach(engines) { engine in
                         Text("\(engine.runtimeName) · \(engine.model) · \(String(engine.port))").tag(Optional(engine.id))
                     }
