@@ -1,4 +1,5 @@
 """Offline tests with generated metrics and no access to local oMLX state."""
+import hashlib
 import json
 import runpy
 import tempfile
@@ -73,6 +74,16 @@ class PrefillTests(unittest.TestCase):
         reset = self.sample(6, 200, 100)
         self.assertIsNone(reset["window"])
         self.assertIsNone(cli["compute_live_grade"](reset)["score"])
+
+    def test_json_window_keeps_only_current_counters_and_tolerates_timer_jitter(self):
+        self.tracker = cli["EngineTracker"]("json", trends=False)
+        for t in range(500):
+            self.sample(t, 400 * t, 200 * t)
+        self.assertEqual(len(self.tracker.samples), 6)
+        self.assertTrue(all(set(s) == {"ts", "counters"} for s in self.tracker.samples))
+        self.assertFalse(hasattr(self.tracker, "prefill_hist"))
+        self.assertEqual(self.sample(504.001, 200000, 100000)["window"]["prefill_tps"], 2000)
+        self.assertIsNone(self.sample(514, 200400, 100200)["window"])
 
 
 class NativeRuntimeTests(unittest.TestCase):
@@ -225,6 +236,22 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(self.frame()[0]["runtime"], "splash")
         self.assertEqual([u.path for u in self.urls], ["/v1/models/status"])
 
+    def test_prefill_resumes_from_last_count_after_activity_outage(self):
+        row = {"request_id": "same", "processed": 512, "total": 2048, "speed": 2000}
+        self.live.update(generating=[], prefilling=[row])
+        self.assertIn("prefill", self.frame()[0]["live_grade"]["components"])
+        self.now += 1
+        self.activity = None
+        self.assertFalse(self.frame()[0]["native"]["activity_available"])
+        self.activity = [self.live]
+        for processed, speed, graded in [(512, None, False), (576, 2000, False), (640, 2000, True)]:
+            with self.subTest(processed=processed):
+                self.now += 1
+                row["processed"] = processed
+                engine, = self.frame()
+                self.assertEqual(engine["prefill"]["window_tps"], speed)
+                self.assertEqual("prefill" in engine["live_grade"]["components"], graded)
+
     def test_tier_uses_displayed_score_at_rounding_boundaries(self):
         for speed, score, tier in [(159.9, 88.0, "S+"), (159.8, 87.9, "S"), (124.9, 74.0, "S"),
                                    (94.5, 58.0, "A"), (64.94, 40.0, "B")]:
@@ -234,6 +261,123 @@ class NativeRuntimeTests(unittest.TestCase):
                 self.assertEqual((grade["score"], grade["tier"]), (score, tier))
                 self.assertIn(f"[{tier}]", self.screen)
                 self.assertIn(f"{score:.1f} 分", self.screen)
+
+    def process_frame(self, by_port):
+        lines = [(port, f"server.server --serve-record mock --model {name} --port {port}")
+                 for port, (name, _) in by_port.items()]
+
+        def get(url, key, timeout):
+            u = urlsplit(url)
+            if u.path == "/status":
+                return by_port[u.port][1]
+            return self.get(url, key, timeout)
+
+        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=lambda: lines, proc_env_key=lambda _: None):
+            engines, info = self.collect("http://127.0.0.1:8000", None, {}, self.trackers, 5)
+            cli["render_frame"](engines, info, 1, 5, self.now)
+            return {e["port"]: e for e in cli["build_json"](engines, info, self.now)["engines"]}
+
+    def test_splash_staging_hash_disambiguates_models_with_same_slug_and_native_prefix(self):
+        self.model["id"] = self.live["id"] = "A"
+        statuses = {}
+        for port, mid in [(9001, "A+B"), (9002, "A/B")]:
+            self.models.append({"id": mid, "loaded": True, "external_engine": "splash"})
+            name = "omlx/A-B-" + hashlib.sha1(mid.encode()).hexdigest()[:8]
+            statuses[port] = (name, {"ready": True})
+        engines = self.process_frame(statuses)
+        self.assertEqual({port: (e["runtime"], e["model"]) for port, e in engines.items()},
+                         {8000: ("omlx", "A"), 9001: ("splash", "A+B"), 9002: ("splash", "A/B")})
+
+    def test_malformed_splash_status_does_not_interrupt_other_engines(self):
+        self.models.extend({"id": mid, "loaded": True, "external_engine": "splash"} for mid in ("Bad", "Good"))
+        for bad in [[], {"active_requests": [None]}, {"metrics": {"ttft_ms": {"p95": "invalid"}}},
+                    {"metrics": {"decode_output_tokens": "invalid"}, "scheduler": {"decode_batches": 2}}]:
+            with self.subTest(status=bad):
+                engines = self.process_frame({9001: ("omlx/Bad-12345678", bad),
+                                              9002: ("omlx/Good-12345678", {"ready": True})})
+                self.assertTrue(engines[9001]["error"])
+                self.assertTrue(engines[9002]["ready"])
+                self.assertEqual(engines[8000]["decode"]["window_tps"], 120)
+
+    def test_slow_stats_share_two_second_budget_without_starving_models(self):
+        self.models = [{"id": mid, "loaded": True} for mid in ("A", "B", "C")]
+        self.stats["total_requests"] = 1
+        observed, timeouts = set(), []
+
+        def get(url, key, timeout):
+            if urlsplit(url).path == "/admin/api/stats":
+                timeouts.append((timeout, start + 2 - self.now))
+                self.now += min(timeout, 1.25)
+                if timeout < 1.25:
+                    raise TimeoutError()
+            return self.get(url, key, timeout)
+
+        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=lambda: []), \
+                patch("time.monotonic", side_effect=lambda: self.now):
+            for _ in range(6):
+                start = self.now
+                engines, _ = self.collect("http://127.0.0.1:8000", None, {}, self.trackers, 5)
+                observed.update(e["model"] for e in engines if e["snap"]["requests"]["completed"] == 1)
+                self.now += 3
+        with self.subTest(check="all models refreshed"):
+            self.assertEqual(observed, {"A", "B", "C"})
+        with self.subTest(check="remaining budget"):
+            for timeout, remaining in timeouts:
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, remaining)
+
+    def test_invalid_model_list_is_an_outage_and_recovery_sets_a_new_baseline(self):
+        self.live.update(generating=[], prefilling=[{"request_id": "a", "processed": 512, "speed": 1000}])
+        self.assertEqual(self.frame()[0]["prefill"]["window_tps"], 1000)
+        for bad in [{}, {"models": None}, {"models": [{}]}, {"models": [{"id": "missing-state"}]}]:
+            with patch.dict(self.collect.__globals__, http_json=lambda *a, **k: bad, proc_lines=lambda: []):
+                engines, info = self.collect("http://[::1]:8000", None, {}, self.trackers, 5)
+                self.assertFalse(info["ok"])
+                self.assertFalse(engines)
+        self.live["prefilling"][0]["processed"] = 1024
+        self.assertIsNone(self.frame()[0]["prefill"]["window_tps"])
+
+    def test_idle_and_native_use_only_api_and_splash_rescans_on_change(self):
+        discovery = cli["SplashDiscovery"]()
+        scans = []
+        port = 8123
+        def processes():
+            scans.append(self.now)
+            name = cli["splash_repo_id"]("Test")
+            return [(port, f"server.server --serve-record demo --model {name} --port {port}")]
+
+        def get(url, key, timeout):
+            if urlsplit(url).path == "/status":
+                if urlsplit(url).port != port:
+                    raise ConnectionRefusedError()
+                return {"ready": True}
+            return self.get(url, key, timeout)
+
+        def tick():
+            self.now += 1
+            engines, info = self.collect("http://127.0.0.1:8000", None, {}, self.trackers, 5, discovery, False)
+            cli["render_frame"](engines, info, 1, 5, self.now)
+            return cli["build_json"](engines, info, self.now)["engines"]
+
+        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=processes, proc_env_key=lambda _: None), \
+                patch("time.monotonic", side_effect=lambda: self.now):
+            self.models = []
+            for _ in range(60):
+                self.assertEqual(tick(), [])
+            self.models = [self.model]
+            for _ in range(60):
+                self.assertEqual(tick()[0]["runtime"], "omlx")
+            self.assertFalse(scans)
+            self.models.append({"id": "Test", "loaded": True, "external_engine": "splash"})
+            for _ in range(10):
+                self.assertEqual(tick()[0]["port"], port)
+            self.assertEqual(len(scans), 1)
+            port = 8124
+            self.assertTrue(tick()[0]["error"])
+            self.assertEqual(tick()[0]["port"], port)
+            self.assertEqual(len(scans), 2)
+            self.models.pop()
+            self.assertEqual([e["runtime"] for e in tick()], ["omlx"])
 
 
 class LocalOnlyTests(unittest.TestCase):

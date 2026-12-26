@@ -17,6 +17,7 @@ omlx-live — oMLX 运行中模型的实时监控（Draft 接受率 / Decode TPS
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -361,89 +362,113 @@ def proc_lines() -> list[tuple[int, str]]:
 
 
 def proc_env_key(pid: int) -> str | None:
-    try:
-        out = subprocess.run(
-            ["/bin/ps", "eww", "-p", str(pid)],
-            capture_output=True, text=True, errors="replace", timeout=3,
-        ).stdout
-    except Exception:
-        return None
+    out = subprocess.run(
+        ["/bin/ps", "eww", "-p", str(pid)],
+        capture_output=True, text=True, errors="replace", timeout=3,
+    ).stdout
+    if "server.server" not in out or "--serve-record" not in out:
+        raise ProcessLookupError()
     m = re.search(r"SPLASH_API_KEY=(\S+)", out)
     return m.group(1) if m else None
 
 
-def discover_splash_engines(loaded_ids: list[str], model_settings: dict) -> list[dict]:
-    """Find live Splash launcher processes and fetch their /status."""
+def confirmed_native(model):
+    return ("external_engine" in model and model.get("external_engine") in (None, "omlx")
+            and not model.get("is_loading") and model.get("model_format") != "gguf")
+
+
+def splash_repo_id(model_id: str) -> str:
+    # Match oMLX's engine/splash.py staging format, including ambiguous slugs.
+    slug = re.sub(r"[^A-Za-z0-9._]+", "-", model_id)
+    slug = re.sub(r"\.{2,}", ".", slug).strip("-.")[:87].strip("-.")
+    digest = hashlib.sha1(model_id.encode()).hexdigest()[:8]
+    return f"omlx/{slug or 'model'}-{digest}"
+
+
+def splash_processes():
+    """Keep only launch coordinates and the draft name, never command lines or keys."""
+    drafts, servers = {}, {}
+    for pid, cmd in proc_lines():
+        server = "server.server" in cmd
+        if not server and " splash serve " not in " " + cmd:
+            continue
+        model = re.search(r"--model[=\s]+(omlx/\S+)", cmd)
+        if not model:
+            continue
+        name = model.group(1)
+        draft = re.search(r"--draft-model[=\s]+(\S+)", cmd)
+        if draft:
+            drafts.setdefault(name, Path(draft.group(1)).name)
+        if server and "--serve-record" in cmd:
+            port = re.search(r"--port[=\s]+(\d{1,5})(?:\s|$)", cmd)
+            if port and 0 < int(port.group(1)) <= 65535:
+                servers.setdefault(int(port.group(1)), (pid, name))
+    return [(pid, port, name, drafts.get(name)) for port, (pid, name) in servers.items()]
+
+
+class SplashDiscovery:
+    """Re-scan on model changes, failed connections or a periodic compatibility check."""
+    def __init__(self):
+        self.signature = None
+        self.scan_at = 0
+        self.servers = []
+        self.staged = {}
+
+    def get(self, info):
+        # Modern oMLX explicitly marks a loaded Splash engine. Older versions
+        # and a temporarily unavailable status API still need process discovery.
+        models = [m for m in info["loaded"] if not confirmed_native(m)]
+        signature = (info["ok"], [(m["id"], m.get("external_engine"), m.get("is_loading"),
+                                   m.get("model_format")) for m in models])
+        now = time.monotonic()
+        if signature != self.signature or now >= self.scan_at:
+            self.signature = signature
+            if info["ok"]:
+                self.staged = {splash_repo_id(m["id"]): m["id"] for m in models}
+            self.servers = [] if info["ok"] and not models else splash_processes()
+            # Probe again soon while oMLX is launching a new Splash process.
+            found = {self.model_id(s[2]) for s in self.servers}
+            pending = any((m.get("external_engine") == "splash" or m.get("model_format") == "gguf")
+                          and m["id"] not in found for m in models)
+            self.scan_at = now + (2 if pending else 15)
+        return self.servers
+
+    def model_id(self, name):
+        if name in self.staged:
+            return self.staged[name]
+        # Older launchers may pass a plain ID. Never guess from a shared prefix.
+        raw = name.removeprefix("omlx/")
+        return re.sub(r"-[0-9a-f]{8}$", "", raw)
+
+
+def discover_splash_engines(info, model_settings, discovery):
     engines = []
-    lines = proc_lines()
-
-    # 映射 splash 进程上的 --model omlx/<id>-<hash> 到 omlx 模型 id
-    def match_model_id(splash_model: str) -> str:
-        name = splash_model[len("omlx/"):] if splash_model.startswith("omlx/") else splash_model
-        for mid in sorted(loaded_ids, key=len, reverse=True):
-            if name == mid or name.startswith(mid + "-"):
-                return mid
-        # 去掉尾部 -<8位十六进制>
-        return re.sub(r"-[0-9a-f]{8}$", "", name)
-
-    # 从 splash serve 命令行里解析 draft 模型（作为 model_settings 的后备）
-    draft_by_splash_model: dict[str, str] = {}
-    for pid, cmd in lines:
-        if "server.server" in cmd or " splash serve " in cmd or cmd.startswith("splash serve "):
-            mm = re.search(r"--model[=\s]+(\S+)", cmd)
-            dm = re.search(r"--draft-model[=\s]+(\S+)", cmd)
-            if mm and dm:
-                draft_by_splash_model.setdefault(mm.group(1), dm.group(1))
-
-    seen_ports = set()
-    for pid, cmd in lines:
-        if "server.server" not in cmd or "--serve-record" not in cmd:
-            continue
-        if "--port" not in cmd or "--model" not in cmd:
-            continue
-        pm = re.search(r"--port[=\s]+(\d+)", cmd)
-        mm = re.search(r"--model[=\s]+(\S+)", cmd)
-        if not pm or not mm:
-            continue
-        port = int(pm.group(1))
-        if port in seen_ports:
-            continue
-        splash_model = mm.group(1)
-        if not splash_model.startswith("omlx/"):
-            continue  # 只关心由 oMLX 拉起的引擎
-
-        key = proc_env_key(pid)
+    for pid, port, name, draft in discovery.get(info):
+        engine = {"pid": pid, "port": port, "model": discovery.model_id(name), "splash_model": name}
         try:
+            key = proc_env_key(pid)
             status = http_json(f"http://127.0.0.1:{port}/status", key, timeout=2.0)
-        except Exception as exc:  # noqa: BLE001
-            engines.append({
-                "pid": pid, "port": port, "error": safe_error(exc),
-                "model": match_model_id(splash_model),
-                "splash_model": splash_model,
-            })
-            seen_ports.add(port)
-            continue
-
-        inst = status.get("instance") or {}
-        if inst.get("pid") not in (None, pid) and inst.get("port") not in (None, port):
-            # 端口对不上进程，可能是旧进程残留记录
-            continue
-
-        model_id = match_model_id(inst.get("model") or splash_model)
-        ms = model_settings.get(model_id) or {}
-        draft_path = ms.get("dflash_draft_model") or draft_by_splash_model.get(
-            inst.get("model") or splash_model
-        )
-        engines.append({
-            "pid": pid,
-            "port": port,
-            "model": model_id,
-            "splash_model": inst.get("model") or splash_model,
-            "draft_model": Path(draft_path).name if draft_path else None,
-            "status": status,
-        })
-        seen_ports.add(port)
-
+            if not isinstance(status, dict) or not status:
+                raise ValueError()
+            inst = status.get("instance", {})
+            if not isinstance(inst, dict):
+                raise ValueError()
+            if inst.get("pid") not in (None, pid) and inst.get("port") not in (None, port):
+                discovery.scan_at = 0
+                continue
+            staged = inst.get("model") or name
+            if not isinstance(staged, str):
+                raise ValueError()
+            model_id = discovery.staged.get(name) or discovery.model_id(staged)
+            settings = model_settings.get(model_id)
+            path = settings.get("dflash_draft_model") if isinstance(settings, dict) else None
+            engine.update(model=model_id, splash_model=staged, status=status,
+                          draft_model=Path(path).name if isinstance(path, str) and path else draft)
+        except Exception as exc:
+            if isinstance(exc, OSError):
+                discovery.scan_at = 0
+            engine["error"] = safe_error(exc)
+        engines.append(engine)
     return engines
 
 
@@ -451,10 +476,15 @@ def omlx_loaded_models(base_url: str, key: str | None) -> dict:
     """Query oMLX for loaded models. Returns {'ok': bool, 'loaded': [...], 'error': ...}."""
     try:
         data = http_json(f"{base_url}/v1/models/status", key, timeout=2.0)
-        models = data.get("models") or []
+        models = data.get("models")
+        if not isinstance(models, list) or any(
+            not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]
+            or not (isinstance(m.get("loaded"), bool) or m.get("is_loading") is True)
+            for m in models
+        ):
+            raise ValueError()
         # Profiles mirror their source, and the built-in converter is always loaded.
-        loaded = [m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)
-                  and m["id"] and (m.get("loaded") or m.get("is_loading"))
+        loaded = [m for m in models if (m.get("loaded") or m.get("is_loading"))
                   and not m.get("source_model_id") and not m.get("is_helper")
                   and m.get("engine_type") != "markitdown"]
         return {
@@ -471,12 +501,39 @@ def omlx_loaded_models(base_url: str, key: str | None) -> dict:
 # 指标提取与窗口速率
 # --------------------------------------------------------------------------- #
 
+def validate_metrics(data, counts="", values=""):
+    """Reject incompatible values before they enter a tracker or the Swift JSON decoder."""
+    if not isinstance(data, dict):
+        raise ValueError()
+    for fields, check in ((counts, count), (values, number)):
+        for field in fields.split():
+            value = data.get(field)
+            if value is not None and check(value) is None:
+                raise ValueError()
+
+
 def extract_snapshot(status: dict) -> dict:
-    m = status.get("metrics") or {}
-    sched = status.get("scheduler") or {}
+    m = status.get("metrics", {})
+    sched = status.get("scheduler", {})
+    active = status.get("active_requests", [])
+    validate_metrics(status, "maximum_context_tokens")
+    validate_metrics(m, "drafted_tokens accepted_draft_tokens prefill_input_tokens decode_output_tokens",
+                     "prefill_wall_ms decode_wall_ms draft_acceptance_rate prefill_tokens_per_second "
+                     "decode_tokens_per_second decode_cycle_ms")
+    validate_metrics(sched, "prefilling decoding queued waiting_resources prefill_units decode_batches")
     cur_pre = m.get("current_prefill_batch") or {}
     cur_dec = m.get("current_decode_batch") or {}
-    active = status.get("active_requests") or []
+    for batch in (cur_pre, cur_dec):
+        validate_metrics(batch, "input_tokens output_tokens drafted_tokens accepted_draft_tokens width",
+                         "tokens_per_second wall_ms")
+    for field in ("ttft_ms", "itl_ms"):
+        validate_metrics(m.get(field) or {}, "samples", "p50 p95")
+    if not isinstance(active, list):
+        raise ValueError()
+    for request in active:
+        validate_metrics(request, "prompt_tokens prompt_processed generated_tokens max_new_tokens", "age_ms")
+        if request.get("phase") is not None and not isinstance(request["phase"], str):
+            raise ValueError()
 
     drafted = m.get("drafted_tokens") or 0
     accepted = m.get("accepted_draft_tokens") or 0
@@ -496,9 +553,13 @@ def extract_snapshot(status: dict) -> dict:
     gov = status.get("memory_governor") or {}
     reqs = status.get("requests") or {}
     cache = status.get("cache") or {}
+    validate_metrics(mem, values="current_bytes peak_bytes")
+    validate_metrics(gov, values="limit_bytes")
+    validate_metrics(reqs, "submitted completed failed")
+    validate_metrics(cache, "reused_tokens prompt_tokens", "token_hit_rate hit_rate")
 
     return {
-        "ts": time.time(),
+        "ts": time.monotonic(),
         "counters": counters,
         "ready": bool(status.get("ready")),
         "context": status.get("maximum_context_tokens"),
@@ -586,14 +647,16 @@ class EngineTracker:
     MAX_SAMPLES = 240
     MAX_SPARK = 36
 
-    def __init__(self, key: str):
+    def __init__(self, key: str, trends: bool = True):
         self.key = key
         self.samples: deque[dict] = deque(maxlen=self.MAX_SAMPLES)
-        self.accept_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
-        self.decode_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
-        self.prefill_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+        if trends:
+            self.accept_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+            self.decode_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+            self.prefill_hist: deque[float] = deque(maxlen=self.MAX_SPARK)
+        self.trends = trends
 
-    def _prefill_delta(self, base: dict) -> tuple[int, float]:
+    def _prefill_delta(self) -> tuple[int, float]:
         # 短请求可能在两次轮询之间完成。只回溯窗口内 token 和耗时都连续增长的区间。
         samples = reversed(self.samples)
         current = next(samples)["counters"]
@@ -603,8 +666,6 @@ class EngineTracker:
             if older["prefill_tok"] >= start["prefill_tok"] or older["prefill_ms"] >= start["prefill_ms"]:
                 break
             start = older
-            if sample is base:
-                break
         return current["prefill_tok"] - start["prefill_tok"], current["prefill_ms"] - start["prefill_ms"]
 
     def update(self, snap: dict, window_s: float) -> dict:
@@ -615,25 +676,25 @@ class EngineTracker:
             # 引擎重启导致累计值回退 -> 清空历史
             if any(cur_counters[k] < pc[k] for k in cur_counters):
                 self.samples.clear()
-                self.accept_hist.clear()
-                self.decode_hist.clear()
-                self.prefill_hist.clear()
+                if self.trends:
+                    self.accept_hist.clear()
+                    self.decode_hist.clear()
+                    self.prefill_hist.clear()
         now = snap["ts"]
-        self.samples.append(snap)
-
-        # 选择时间最接近 now - window_s 的基准采样
-        base = None
-        cutoff = now - window_s
-        for s in self.samples:
-            if s["ts"] >= cutoff:
-                base = s
+        # The window needs only counters. Do not retain request metadata or full frames.
+        # Allow scheduler jitter when the CLI polling interval equals its window.
+        while self.samples and self.samples[0]["ts"] < now - window_s:
+            if len(self.samples) == 1 and now - self.samples[0]["ts"] <= window_s + 0.05:
                 break
+            self.samples.popleft()
+        self.samples.append({"ts": now, "counters": cur_counters})
         win = None
-        if base is not None and base is not self.samples[-1]:
+        if len(self.samples) > 1:
+            base = self.samples[0]
             bc = base["counters"]
             d_draft = cur_counters["drafted"] - bc["drafted"]
             d_acc = cur_counters["accepted"] - bc["accepted"]
-            d_pre_tok, d_pre_ms = self._prefill_delta(base)
+            d_pre_tok, d_pre_ms = self._prefill_delta()
             d_dec_tok = cur_counters["decode_tok"] - bc["decode_tok"]
             d_dec_ms = cur_counters["decode_ms"] - bc["decode_ms"]
             d_cycles = cur_counters["decode_cycles"] - bc["decode_cycles"]
@@ -651,11 +712,9 @@ class EngineTracker:
                 "decode_tokens": d_dec_tok,
                 "tok_per_cycle": (d_dec_tok / d_cycles) if d_cycles > 0 else None,
             }
-            if d_draft > 0 and win["draft_acceptance_rate"] is not None:
+        if self.trends and win:
+            if win["draft_acceptance_rate"] is not None:
                 self.accept_hist.append(win["draft_acceptance_rate"])
-            elif snap["scheduler"]["decoding"] == 0 and d_dec_tok == 0:
-                # 空闲时保留上一次窗口值，不污染历史
-                pass
             if win["decode_tps"] is not None:
                 self.decode_hist.append(win["decode_tps"])
             if win["prefill_tps"] is not None:
@@ -697,13 +756,10 @@ class NativeTracker:
         self.stats = {}
         self.refresh_at = 0
 
-    def refresh_stats(self, base_url, key, model_id, now):
-        if now < self.refresh_at:
-            return
-        self.refresh_at = now + 5
+    def refresh_stats(self, base_url, key, model_id, now, timeout):
         query = urlencode({"model": model_id, "scope": "session"})
         try:
-            data = http_json(f"{base_url}/admin/api/stats?{query}", key, timeout=1.5)
+            data = http_json(f"{base_url}/admin/api/stats?{query}", key, timeout=timeout)
             # Never cache the rest of the dashboard response or its request data.
             self.stats = {k: count(data.get(k)) for k in (
                 "total_requests", "total_prompt_tokens", "total_completion_tokens", "total_cached_tokens"
@@ -711,7 +767,15 @@ class NativeTracker:
             for k in ("avg_generation_tps", "avg_prefill_tps"):
                 self.stats[k] = number(data.get(k)) or None
         except Exception:
+            # A truncated request stays first in line for a full attempt next poll.
+            if timeout < 1.5:
+                return
             self.stats = {}
+        self.refresh_at = now + 5
+
+    def interrupt(self):
+        # An unknown frame breaks continuity. The next counter is a baseline, not a delta.
+        self.progress = None
 
     def live_requests(self, activity, now, window_s):
         requests = []
@@ -742,7 +806,11 @@ class NativeTracker:
             elapsed = number(row.get("elapsed"))
             speed = None
             if isinstance(rid, str) and rid and processed is not None:
-                previous, chunks = self.progress.get(rid, (0, deque(maxlen=EngineTracker.MAX_SAMPLES)))
+                if self.progress and rid in self.progress:
+                    previous, chunks = self.progress[rid]
+                else:
+                    previous = processed if self.progress is None else 0
+                    chunks = deque(maxlen=EngineTracker.MAX_SAMPLES)
                 delta = processed - previous
                 if delta > 0 and (total is None or processed < total):
                     speed = number(row.get("speed")) or None
@@ -772,6 +840,8 @@ class NativeTracker:
         processed = max(0, prompt - cached) if prompt is not None and cached is not None else None
         live = activity or {}
         requests, window = self.live_requests(live if ready else {}, now, window_s)
+        if ready and activity is None:
+            self.interrupt()
         return {
             "runtime": "omlx", "ready": ready,
             "context": count(model.get("max_context_window")) or count(model.get("model_context_length")),
@@ -800,11 +870,12 @@ class NativeTracker:
 
 
 def native_models(models, model_settings, engines):
-    seen = {eng["model"] for eng in engines}
+    splash = {eng["model"] for eng in engines}
+    seen = set()
     for model in models:
         mid = model["id"]
         # GGUF uses an external engine even before oMLX sets external_engine.
-        if mid in seen or model.get("model_format") == "gguf":
+        if mid in seen or model.get("model_format") == "gguf" or (mid in splash and not confirmed_native(model)):
             continue
         external = model.get("external_engine")
         if model.get("is_loading") or "external_engine" not in model:
@@ -1047,45 +1118,60 @@ def print_lines(lines: list[str], clear: bool) -> None:
 # --------------------------------------------------------------------------- #
 
 def collect(base_url: str, key: str | None, model_settings: dict,
-            trackers: dict[str, EngineTracker | NativeTracker], window_s: float) -> tuple[list[dict], dict]:
+            trackers: dict[str, EngineTracker | NativeTracker], window_s: float,
+            discovery: SplashDiscovery | None = None, trends: bool = True) -> tuple[list[dict], dict]:
     omlx_info = omlx_loaded_models(base_url, key)
-    loaded_ids = omlx_info.get("loaded_ids") or []
-    engines = discover_splash_engines(loaded_ids, model_settings)
+    engines = discover_splash_engines(omlx_info, model_settings, discovery or SplashDiscovery())
 
     alive = {f"{e['pid']}:{e['port']}" for e in engines}
     for eng in engines:
-        if eng.get("error"):
-            continue
         tracker_key = f"{eng['pid']}:{eng['port']}"
         tracker = trackers.get(tracker_key)
         if tracker is None:
-            tracker = trackers[tracker_key] = EngineTracker(tracker_key)
-        snap = extract_snapshot(eng["status"])
-        snap = tracker.update(snap, window_s)
-        eng["snap"] = snap
-        eng["tracker"] = tracker
-        eng["grade"] = compute_live_grade(snap)
+            tracker = trackers[tracker_key] = EngineTracker(tracker_key, trends)
+        if eng.get("error"):
+            tracker.samples.clear()
+            continue
+        try:
+            snap = tracker.update(extract_snapshot(eng["status"]), window_s)
+            eng.update(snap=snap, tracker=tracker if trends else None, grade=compute_live_grade(snap))
+        except (AttributeError, TypeError, ValueError, ArithmeticError, KeyError) as exc:
+            tracker.samples.clear()
+            eng["error"] = safe_error(exc)
 
     models = list(native_models(omlx_info["loaded"], model_settings, engines))
     if models:
         port = urlsplit(base_url).port or 80
         activity = native_activity(base_url, key)
         now = time.monotonic()
+        native = []
         for model in models:
             mid = model["id"]
             tracker_key = f"omlx:{port}:{mid}"
             alive.add(tracker_key)
             if tracker_key not in trackers:
                 trackers[tracker_key] = NativeTracker()
-            tracker = trackers[tracker_key]
-            # Bound time spent on per-model statistics on a slow server.
-            if model.get("loaded") and not model.get("is_loading") and time.monotonic() - now < 2:
-                tracker.refresh_stats(base_url, key, mid, now)
+            native.append((model, trackers[tracker_key]))
+
+        # Oldest due first for network work only. Keep the UI in model-list order.
+        due = [(m["id"], t) for m, t in native
+               if m.get("loaded") and not m.get("is_loading") and t.refresh_at <= now]
+        for mid, tracker in sorted(due, key=lambda item: item[1].refresh_at):
+            remaining = now + 2 - time.monotonic()
+            if remaining <= 0:
+                break
+            tracker.refresh_stats(base_url, key, mid, now, min(1.5, remaining))
+
+        for model, tracker in native:
+            mid = model["id"]
             snap = tracker.snapshot(model, activity.get(mid), now, window_s)
             engines.append({"model": mid, "port": port, "snap": snap, "grade": compute_live_grade(snap)})
 
     for expired in trackers.keys() - alive:
-        del trackers[expired]
+        if not omlx_info["ok"] and isinstance(trackers[expired], NativeTracker):
+            trackers[expired].interrupt()
+        else:
+            del trackers[expired]
     return engines, omlx_info
 
 
@@ -1185,11 +1271,9 @@ def main() -> int:
     json_live = args.json and args.watch and not args.once
     is_tty = sys.stdout.isatty() and not args.plain
 
-    # 首帧数据；为了窗口指标在首帧就有些数据，实时模式先采两次
-    engines, omlx_info = collect(base_url, key, model_settings, trackers, window_s)
+    discovery = SplashDiscovery()
     session_start = time.time()
 
-    old_winch = None
     stop = {"flag": False}
 
     def _stop(signum, frame):
@@ -1208,9 +1292,8 @@ def main() -> int:
                 time.sleep(interval)
                 if stop["flag"]:
                     break
-                # 逐引擎增量刷新前重新采集
-                engines, omlx_info = collect(base_url, key, model_settings, trackers, window_s)
             first = False
+            engines, omlx_info = collect(base_url, key, model_settings, trackers, window_s, discovery, live)
             now = time.time()
 
             if args.json:
