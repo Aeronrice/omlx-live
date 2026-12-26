@@ -1,7 +1,11 @@
 """Offline tests with generated metrics and no access to local oMLX state."""
 import hashlib
+import io
 import json
+import os
 import runpy
+import socket
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -272,7 +276,8 @@ class NativeRuntimeTests(unittest.TestCase):
                 return by_port[u.port][1]
             return self.get(url, key, timeout)
 
-        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=lambda: lines, proc_env_key=lambda _: None):
+        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=lambda: lines, proc_env_key=lambda _: None,
+                        proc_identity=lambda pid, port: (pid, port)):
             engines, info = self.collect("http://127.0.0.1:8000", None, {}, self.trackers, 5)
             cli["render_frame"](engines, info, 1, 5, self.now)
             return {e["port"]: e for e in cli["build_json"](engines, info, self.now)["engines"]}
@@ -359,7 +364,8 @@ class NativeRuntimeTests(unittest.TestCase):
             cli["render_frame"](engines, info, 1, 5, self.now)
             return cli["build_json"](engines, info, self.now)["engines"]
 
-        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=processes, proc_env_key=lambda _: None), \
+        with patch.dict(self.collect.__globals__, http_json=get, proc_lines=processes, proc_env_key=lambda _: None,
+                        proc_identity=lambda pid, port: (pid, port)), \
                 patch("time.monotonic", side_effect=lambda: self.now):
             self.models = []
             for _ in range(60):
@@ -378,6 +384,148 @@ class NativeRuntimeTests(unittest.TestCase):
             self.assertEqual(len(scans), 2)
             self.models.pop()
             self.assertEqual([e["runtime"] for e in tick()], ["omlx"])
+
+    def test_splash_credentials_follow_only_the_verified_listener(self):
+        discovery = cli["SplashDiscovery"]()
+        info = {"ok": True, "loaded": [{"id": "Test", "external_engine": "splash"}]}
+        scans, reads, sent = [], [], []
+        started, port = 10, 8123
+
+        def processes():
+            scans.append(self.now)
+            return [(42, f"server.server --serve-record demo --model omlx/Test --port {port}")]
+
+        def identity(pid, expected_port):
+            if expected_port != port or started is None:
+                raise ProcessLookupError()
+            return started
+
+        def key(pid):
+            reads.append(pid)
+            return f"synthetic-{started}"
+
+        def get(url, key, timeout):
+            sent.append((urlsplit(url).port, key))
+            return {"ready": True}
+
+        def tick():
+            self.now += 1
+            return cli["discover_splash_engines"](info, {}, discovery)
+
+        with patch.dict(self.collect.__globals__, proc_lines=processes, proc_identity=identity,
+                        proc_env_key=key, http_json=get), patch("time.monotonic", side_effect=lambda: self.now):
+            for _ in range(90):
+                self.assertNotIn("synthetic-", json.dumps(tick()))
+            self.assertEqual((len(scans), len(reads), len(sent)), (1, 1, 90))
+            started = 20
+            self.assertTrue(tick()[0]["error"])
+            self.assertEqual(len(sent), 90)
+            tick()
+            self.assertEqual(sent[-1], (8123, "synthetic-20"))
+            port = 8124
+            self.assertTrue(tick()[0]["error"])
+            self.assertEqual(len(sent), 91)
+            tick()
+            self.assertEqual(sent[-1], (8124, "synthetic-20"))
+            self.assertEqual((len(scans), len(reads)), (3, 3))
+            started = None
+            self.assertTrue(tick()[0]["error"])
+            self.assertFalse(discovery.credentials)
+            self.assertEqual(len(sent), 92)
+            info["loaded"] = []
+            self.assertFalse(tick())
+
+    def test_splash_identity_change_during_key_read_never_sends_credentials(self):
+        discovery = cli["SplashDiscovery"]()
+        info = {"ok": False, "loaded": []}
+        lines = [(42, "server.server --serve-record demo --model omlx/Test --port 8123")]
+        started = iter((10, 20))
+        sent = []
+        with patch.dict(self.collect.__globals__, proc_lines=lambda: lines, proc_env_key=lambda _: "synthetic",
+                        proc_identity=lambda *_: next(started), http_json=lambda *a, **kw: sent.append(a)):
+            engine, = cli["discover_splash_engines"](info, {}, discovery)
+            self.assertTrue(engine["error"])
+            self.assertFalse(discovery.credentials)
+            self.assertFalse(sent)
+
+    def test_legacy_discovery_retries_missing_servers_and_refreshes_rejected_key(self):
+        discovery = cli["SplashDiscovery"]()
+        info = {"ok": True, "loaded": [{"id": "Test"}]}
+        lines = []
+        keys = iter(("old", "new"))
+
+        def get(url, key, timeout):
+            if key == "old":
+                error = urllib.error.HTTPError(url, 401, "synthetic", {}, io.BytesIO())
+                error.close()
+                raise error
+            return {"ready": True}
+
+        with patch.dict(self.collect.__globals__, proc_lines=lambda: lines, proc_env_key=lambda _: next(keys),
+                        proc_identity=lambda *_: 10, http_json=get), patch("time.monotonic", side_effect=lambda: self.now):
+            self.assertFalse(cli["discover_splash_engines"](info, {}, discovery))
+            lines.append((42, "server.server --serve-record demo --model omlx/Test --port 8123"))
+            self.now += 15
+            engine, = cli["discover_splash_engines"](info, {}, discovery)
+            self.assertEqual(engine["error"], "HTTP 401")
+            self.assertFalse(discovery.credentials)
+            engine, = cli["discover_splash_engines"](info, {}, discovery)
+            self.assertTrue(engine["status"]["ready"])
+
+    def test_persistent_splash_failures_back_off_then_recover(self):
+        info = {"ok": True, "loaded": [{"id": "Test", "external_engine": "splash"}]}
+
+        def processes():
+            scans.append(self.now)
+            return [(42, "server.server --serve-record demo --model omlx/Test --port 8123")]
+
+        def identity(pid, port):
+            if blocked and code is None:
+                raise ProcessLookupError()
+            return 10
+
+        def get(url, key, timeout):
+            if blocked:
+                error = urllib.error.HTTPError(url, code, "synthetic", {}, io.BytesIO())
+                error.close()
+                raise error
+            return {"ready": True}
+
+        for code in (401, 403, None):
+            discovery = cli["SplashDiscovery"]()
+            scans, reads, blocked = [], [], True
+            with self.subTest(code=code), patch("time.monotonic", side_effect=lambda: self.now), \
+                    patch.dict(self.collect.__globals__, proc_lines=processes, proc_identity=identity,
+                               proc_env_key=lambda pid: reads.append(pid), http_json=get):
+                for _ in range(60):
+                    self.now += 1
+                    engine, = cli["discover_splash_engines"](info, {}, discovery)
+                    self.assertTrue(engine["error"])
+                    self.assertFalse(discovery.credentials)
+                self.assertEqual(len(scans), 1 if code else 7)
+                self.assertEqual(len(reads), 7 if code else 0)
+                blocked = False
+                self.now += 15
+                engine, = cli["discover_splash_engines"](info, {}, discovery)
+                self.assertTrue(engine["status"]["ready"])
+                self.assertFalse(discovery.retries)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin libproc")
+    def test_darwin_identity_requires_own_live_tcp_listener(self):
+        identity = cli["proc_identity"]
+        pid = os.getpid()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            with self.assertRaises(ProcessLookupError):
+                identity(pid, port)
+            listener.listen(1)
+            started = identity(pid, port)
+            self.assertGreater(started[0], 0)
+            self.assertIn(started[1], range(1_000_000))
+            self.assertEqual(identity(pid, port), started)
+        with self.assertRaises(ProcessLookupError):
+            identity(pid, port)
 
 
 class LocalOnlyTests(unittest.TestCase):

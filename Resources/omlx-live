@@ -22,6 +22,7 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -29,6 +30,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlencode, urlsplit
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 
 HOME = Path.home()
@@ -372,6 +374,48 @@ def proc_env_key(pid: int) -> str | None:
     return m.group(1) if m else None
 
 
+@lru_cache(maxsize=1)
+def _libproc():
+    import ctypes
+    return ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def proc_identity(pid, port):
+    """Verify the same-user process owns this IPv4 TCP listener before sending a key."""
+    import ctypes
+
+    # Darwin 64-bit <sys/proc_info.h>: PROC_PIDTBSDINFO, PROC_PIDLISTFDS,
+    # PROC_PIDFDSOCKETINFO. Reject unknown layouts and inaccessible processes.
+    lib = _libproc()
+    bsd = ctypes.create_string_buffer(136)
+    if lib.proc_pidinfo(pid, 3, 0, bsd, len(bsd)) != len(bsd):
+        raise ProcessLookupError()
+    owner_pid, uid = struct.unpack_from("=I4xI", bsd, 12)
+    if (owner_pid, uid) != (pid, os.getuid()):
+        raise ProcessLookupError()
+    started = struct.unpack_from("=QQ", bsd, 120)
+    size = lib.proc_pidinfo(pid, 1, 0, None, 0)
+    if not 0 < size <= 8 * 1024 * 1024:
+        raise ProcessLookupError()
+    fds = ctypes.create_string_buffer(size + 128)
+    used = lib.proc_pidinfo(pid, 1, 0, fds, len(fds))
+    if not 0 < used <= len(fds) or used % 8:
+        raise ProcessLookupError()
+    sock = ctypes.create_string_buffer(792)
+    for fd, kind in struct.iter_unpack("=iI", fds.raw[:used]):
+        if kind != 2 or lib.proc_pidfdinfo(pid, fd, 3, sock, len(sock)) != len(sock):
+            continue
+        # socket_fdinfo: AF_INET, SOCKINFO_TCP, insi_lport (network order),
+        # insi_laddr.ina_46.i46a_addr4 and TSI_S_LISTEN.
+        if (struct.unpack_from("=i", sock, 184)[0] == 2
+                and struct.unpack_from("=i", sock, 256)[0] == 2
+                and struct.unpack_from("!H", sock, 268)[0] == port
+                and sock[324:328] in (b"\x7f\x00\x00\x01", b"\x00" * 4)
+                and struct.unpack_from("=i", sock, 344)[0] == 1):
+            return started
+    raise ProcessLookupError()
+
+
 def confirmed_native(model):
     return ("external_engine" in model and model.get("external_engine") in (None, "omlx")
             and not model.get("is_loading") and model.get("model_format") != "gguf")
@@ -407,12 +451,14 @@ def splash_processes():
 
 
 class SplashDiscovery:
-    """Re-scan on model changes, failed connections or a periodic compatibility check."""
+    """Scan on model changes and failure, polling only for incomplete discovery."""
     def __init__(self):
         self.signature = None
         self.scan_at = 0
         self.servers = []
         self.staged = {}
+        self.credentials = {}
+        self.retries = {}
 
     def get(self, info):
         # Modern oMLX explicitly marks a loaded Splash engine. Older versions
@@ -426,12 +472,41 @@ class SplashDiscovery:
             if info["ok"]:
                 self.staged = {splash_repo_id(m["id"]): m["id"] for m in models}
             self.servers = [] if info["ok"] and not models else splash_processes()
+            active = {s[:3] for s in self.servers}
+            for cache in (self.credentials, self.retries):
+                for expired in cache.keys() - active:
+                    del cache[expired]
             # Probe again soon while oMLX is launching a new Splash process.
             found = {self.model_id(s[2]) for s in self.servers}
             pending = any((m.get("external_engine") == "splash" or m.get("model_format") == "gguf")
                           and m["id"] not in found for m in models)
-            self.scan_at = now + (2 if pending else 15)
+            incomplete = not info["ok"] or any(m["id"] not in found for m in models)
+            self.scan_at = now + (2 if pending else 15) if incomplete else float("inf")
         return self.servers
+
+    def key(self, pid, port, name):
+        target = (pid, port, name)
+        started = proc_identity(pid, port)
+        if target in self.credentials:
+            previous, key = self.credentials[target]
+            if started != previous:
+                raise ProcessLookupError()
+            return key
+        key = proc_env_key(pid)
+        if started != proc_identity(pid, port):
+            raise ProcessLookupError()
+        self.credentials[target] = (started, key)
+        return key
+
+    def invalidate(self, target, error, rescan):
+        self.credentials.pop(target, None)
+        # Retry once on the next frame. Bound repeated ps calls per broken engine.
+        previous = self.retries.get(target)
+        delay = min(15, max(2, previous[0] * 2)) if previous else 0
+        retry_at = time.monotonic() + delay
+        self.retries[target] = (delay, retry_at, error)
+        if rescan:
+            self.scan_at = min(self.scan_at, retry_at)
 
     def model_id(self, name):
         if name in self.staged:
@@ -445,17 +520,22 @@ def discover_splash_engines(info, model_settings, discovery):
     engines = []
     for pid, port, name, draft in discovery.get(info):
         engine = {"pid": pid, "port": port, "model": discovery.model_id(name), "splash_model": name}
+        target = (pid, port, name)
+        retry = discovery.retries.get(target)
+        if retry and time.monotonic() < retry[1]:
+            engine["error"] = retry[2]
+            engines.append(engine)
+            continue
         try:
-            key = proc_env_key(pid)
+            key = discovery.key(pid, port, name)
             status = http_json(f"http://127.0.0.1:{port}/status", key, timeout=2.0)
             if not isinstance(status, dict) or not status:
                 raise ValueError()
             inst = status.get("instance", {})
             if not isinstance(inst, dict):
                 raise ValueError()
-            if inst.get("pid") not in (None, pid) and inst.get("port") not in (None, port):
-                discovery.scan_at = 0
-                continue
+            if inst.get("pid") not in (None, pid) or inst.get("port") not in (None, port):
+                raise ProcessLookupError()
             staged = inst.get("model") or name
             if not isinstance(staged, str):
                 raise ValueError()
@@ -464,10 +544,14 @@ def discover_splash_engines(info, model_settings, discovery):
             path = settings.get("dflash_draft_model") if isinstance(settings, dict) else None
             engine.update(model=model_id, splash_model=staged, status=status,
                           draft_model=Path(path).name if isinstance(path, str) and path else draft)
+            discovery.retries.pop(target, None)
         except Exception as exc:
-            if isinstance(exc, OSError):
-                discovery.scan_at = 0
             engine["error"] = safe_error(exc)
+            if isinstance(exc, urllib.error.HTTPError):
+                if exc.code in (401, 403):
+                    discovery.invalidate(target, engine["error"], rescan=False)
+            elif isinstance(exc, (OSError, subprocess.SubprocessError)):
+                discovery.invalidate(target, engine["error"], rescan=True)
         engines.append(engine)
     return engines
 
