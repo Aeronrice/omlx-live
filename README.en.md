@@ -10,9 +10,9 @@ A native macOS menu bar monitor for local oMLX and Splash inference. See generat
 
 ## Install
 
-Use an Apple silicon Mac running macOS 14 or later with Python 3.9+ and oMLX installed locally. Version 1.1.1 supports both the native oMLX Runtime and oMLX-managed Splash engines. Models and inference servers are separate.
+Use an Apple silicon Mac running macOS 14 or later with Python 3.9+ and oMLX installed locally. Version 1.1.2 supports both the native oMLX Runtime and oMLX-managed Splash engines. Models and inference servers are separate.
 
-1. Download the [arm64 ZIP](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.1/oMLX-Live-v1.1.1-macOS-arm64.zip) and [SHA256SUMS.txt](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.1/SHA256SUMS.txt) from [v1.1.1](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.1).
+1. Download the [arm64 ZIP](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.2/oMLX-Live-v1.1.2-macOS-arm64.zip) and [SHA256SUMS.txt](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.2/SHA256SUMS.txt) from [v1.1.2](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.2).
 2. Run `shasum -a 256 -c SHA256SUMS.txt` in the download directory. If it reports `OK`, unzip the app and move it to Applications.
 3. Start oMLX Live. Load a model in oMLX and run a request. The menu bar shows only decode speed, with `— t/s` until a sample is available. Click for the grade and other details.
 
@@ -21,7 +21,7 @@ The binary has an ad hoc signature. It has no Developer ID signature or Apple no
 ```sh
 git clone https://github.com/Aeronrice/omlx-live.git
 cd omlx-live
-git switch --detach v1.1.1
+git switch --detach v1.1.2
 python3 -I -B Tests/test_collector.py
 swift test
 ./script/build_and_run.sh --verify
@@ -37,7 +37,9 @@ The script launches `dist/oMLX Live.app`. For the standalone terminal monitor, r
 - Native oMLX sums the live decode and prefill rates of concurrent requests for the selected model. Session averages and cache hits cover completed requests since the service started. They refresh about every five seconds and stay out of the live grade. Short requests between polls may appear only in session totals.
 - The native monitor uses model status, activity and per-model stats, checked against oMLX 0.8.9. If dashboard access is restricted, available model information stays visible and missing values appear as dashes.
 - Select Decode, Prefill or, on Splash, Draft to switch graphs. Splash uses a five-second sampling window and labels fallback cumulative figures for Decode and Draft.
-- A poll without prefill progress shows a dash and leaves a gap in the graph. The next burst starts fresh and contributes to the grade once it reaches 128 tokens in five seconds.
+- A poll without prefill progress shows a dash and leaves a gap in the graph. After an interruption, the first native counter sets a new baseline. The next burst contributes to the grade once it reaches 128 new tokens in five seconds.
+- Pin a model to keep it selected through temporary outages. The graph retains the last 60 seconds and leaves gaps for missing samples. Automatic selection resumes after a confirmed unload.
+- The grade and standby chart use the displayed one-decimal score. For example, 88.0 points earns S+.
 - Click the grade for its components. Native oMLX weights decode and prefill equally. On Splash, draft acceptance and length contribute 20%, decode and prefill 35% each, and median time to first token 10%. The score reweights available metrics when some are missing.
 - Close the window to continue in the menu bar. Use ⌘L for the panel, ⌘P to pause, ⌘R to reconnect and ⌘Q to quit.
 

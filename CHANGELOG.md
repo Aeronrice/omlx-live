@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.1.2](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.2) (2026-12-26)
+
+### Fixed
+
+- After a gap in native activity or model status, the first valid prefill counter establishes a new baseline. A stale speed can no longer reappear in the grade.
+- Match oMLX-staged Splash IDs even when different names normalize to the same text. A bad Splash response affects only that engine.
+- Keep a pinned model and its recent chart history through temporary outages. Draw a gap for missing samples and clear the pin after a confirmed unload.
+- Refresh overdue session stats first within the two-second polling budget. Grade thresholds now use the displayed one-decimal score.
+
+### Changed
+
+- Skip process scans on confirmed idle and native-only polls. Reuse Splash launch details until the model list changes, a connection fails or the discovery cache expires.
+- Keep only timestamps and counters for the Splash sampling window. The app skips terminal-only trend data.
+- Share grading rules between the collector, grade details and standby chart. The panel and window share their rate cards and graphs.
+
+[Compare changes since 1.1.1](https://github.com/Aeronrice/omlx-live/compare/v1.1.1...v1.1.2)
+
 ## [1.1.1](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.1) (2026-12-25)
 
 ### Added
