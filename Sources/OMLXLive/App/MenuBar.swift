@@ -26,26 +26,61 @@ enum MenuBarLabel {
         return title
     }
 
-    static func apply(speed: String?, badge: String, to button: NSButton) {
-        let label = speed.map(speedTitle) ?? NSAttributedString(string: badge, attributes: [.font: font])
+    static func apply(speed: String?, badge: @autoclosure () -> String, to button: NSButton) {
+        // The icon and font are fixed at setup. Compare before measuring or styling the title.
+        let text = speed.map { " " + $0 } ?? badge()
+        guard button.title != text else { return }
+        let label = speed.map(speedTitle) ?? NSAttributedString(string: text, attributes: [.font: font])
         // Leave room for the status button's edge insets and icon spacing.
         let showLogo = speed == nil && label.size().width + (button.image?.size.width ?? 0) + 12 <= length
         let position: NSControl.ImagePosition = showLogo ? .imageLeading : .noImage
-        guard button.imagePosition != position || button.title != label.string else { return }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
             if button.imagePosition != position { button.imagePosition = position }
             button.attributedTitle = label
         }
-        button.setAccessibilityLabel("oMLX Live，" + (speed.map { "解码速度 " + $0 } ?? badge))
+        button.setAccessibilityLabel("oMLX Live，" + (speed.map { "解码速度 " + $0 } ?? text))
+    }
+}
+
+/// Keep only the user's metric choice between presentations. A hidden hosting
+/// controller would keep measuring the SwiftUI panel as the monitor changes.
+@MainActor
+final class MenuPopover: NSObject, NSPopoverDelegate {
+    private let selection = MenuPanel.Selection()
+    private(set) var current: NSPopover?
+
+    func prepare(store: Monitor, open: @escaping () -> Void) -> NSPopover {
+        if let current { return current }
+        let panel = NSPopover()
+        panel.behavior = .transient
+        panel.animates = false
+        panel.delegate = self
+        let controller = NSHostingController(rootView: MenuPanel(store: store, selection: selection, open: open))
+        controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+        panel.contentViewController = controller
+        current = panel
+        return panel
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if let panel = notification.object as? NSPopover { discard(panel) }
+    }
+
+    func discard(_ panel: NSPopover) {
+        guard panel === current else { return }
+        panel.delegate = nil
+        (panel.contentViewController as? NSHostingController<MenuPanel>)?.sizingOptions = []
+        panel.contentViewController = nil
+        current = nil
     }
 }
 
 @MainActor
 final class MenuBar: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: MenuBarLabel.length)
-    private let panel = NSPopover()
+    private let popover = MenuPopover()
     private let store: Monitor
     private let open: () -> Void
     private let log = Logger(subsystem: "io.github.aeronrice.omlx-live", category: "MenuBar")
@@ -65,11 +100,6 @@ final class MenuBar: NSObject {
             button.action = #selector(toggle)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        panel.behavior = .transient
-        panel.animates = false
-        let controller = NSHostingController(rootView: MenuPanel(store: store) { [weak self] in self?.showWindow() })
-        controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
-        panel.contentViewController = controller
         store.updateBar = { [weak self] in self?.update() }
         update()
     }
@@ -80,14 +110,14 @@ final class MenuBar: NSObject {
     }
 
     @objc private func showWindow() {
-        panel.performClose(nil)
+        popover.current?.performClose(nil)
         open()
     }
 
     @objc func toggle() {
         guard let button = item.button else { return }
         if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control) == true {
-            panel.performClose(nil)
+            popover.current?.performClose(nil)
             let menu = NSMenu()
             menu.addItem(withTitle: "打开监控窗口", action: #selector(showWindow), keyEquivalent: "o").target = self
             menu.addItem(withTitle: store.paused ? "恢复采集" : "暂停采集", action: #selector(pause), keyEquivalent: "p").target = self
@@ -97,12 +127,19 @@ final class MenuBar: NSObject {
             item.menu = menu
             button.performClick(nil)
             item.menu = nil
-        } else if panel.isShown {
+        } else if let panel = popover.current, panel.isShown {
             panel.performClose(nil)
         } else {
+            guard button.window != nil else { return }
+            let panel = popover.prepare(store: store) { [weak self] in self?.showWindow() }
             panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            panel.contentViewController?.view.window?.makeKey()
-            log.notice("Status panel shown=\(self.panel.isShown, privacy: .public)")
+            log.notice("Status panel shown=\(panel.isShown, privacy: .public)")
+            if panel.isShown {
+                panel.contentViewController?.view.window?.makeKey()
+            } else {
+                // AppKit can decline to show when the status item isn't visible.
+                popover.discard(panel)
+            }
         }
     }
 

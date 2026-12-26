@@ -2,9 +2,14 @@ import SwiftUI
 import LiveCore
 
 struct MenuPanel: View {
+    @Observable @MainActor
+    final class Selection {
+        var metric: Metric = .decode
+    }
+
     let store: Monitor
+    @Bindable var selection = Selection()
     let open: () -> Void
-    @State private var selected: Metric = .decode
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -41,7 +46,7 @@ struct MenuPanel: View {
                     Spacer(minLength: 0)
                     EnginePicker(store: store)
                 }
-                RatesAndTrend(store: store, engine: engine, selection: $selected, compact: true)
+                RatesAndTrend(store: store, engine: engine, selection: $selection.metric, compact: true)
                 HStack {
                     if engine.isNative {
                         Text("上下文  " + Format.count(engine.contextTokens))
