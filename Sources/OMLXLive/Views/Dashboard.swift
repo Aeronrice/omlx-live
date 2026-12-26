@@ -5,7 +5,8 @@ struct Dashboard: View {
     let store: Monitor
     @State private var showUsage = false
     var body: some View {
-        let live = store.engine.map { !$0.unavailable } ?? false
+        let engine = store.engine
+        let live = engine?.unavailable == false
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text("oMLX Live").font(.system(size: 15, weight: .semibold))
@@ -22,7 +23,7 @@ struct Dashboard: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    if let engine = store.engine, live, !showUsage || store.usage == nil {
+                    if let engine, live, !showUsage || store.usage == nil {
                         EngineDetails(store: store, engine: engine)
                     } else {
                         if !live {
@@ -39,21 +40,31 @@ struct Dashboard: View {
                 }.padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 20)
             }
             Divider()
-            HStack(spacing: 6) {
-                Image(systemName: "menubar.rectangle")
-                Text("关闭窗口后仍在菜单栏运行")
-                Spacer()
-                if let frame = store.frame {
-                    Text("每 \(store.interval) 秒刷新   ·   " + (store.engine?.isNative == true ? "oMLX 实时活动   ·   " : "5 秒窗口   ·   "))
-                    Text(Date(timeIntervalSince1970: frame.timestamp), format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
-                        .monospacedDigit()
-                } else { Text(store.badge) }
-            }
-            .padding(.horizontal, 22).frame(height: 35)
-            .foregroundStyle(.secondary).font(.system(size: 11.5))
+            DashboardFooter(store: store, native: engine?.isNative == true)
         }
         .frame(minWidth: 696, minHeight: 478)
         .onChange(of: live) { _, _ in showUsage = false }
         .tint(.mintInk)
+    }
+}
+
+/// Keep the per-sample clock independent of the rest of the dashboard.
+private struct DashboardFooter: View {
+    let store: Monitor
+    let native: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "menubar.rectangle")
+            Text("关闭窗口后仍在菜单栏运行")
+            Spacer()
+            if let update = store.lastUpdate {
+                Text("每 \(store.effectiveInterval) 秒刷新   ·   " + (native ? "oMLX 实时活动   ·   " : "5 秒窗口   ·   "))
+                Text(update, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
+                    .monospacedDigit()
+            } else { Text(store.badge) }
+        }
+        .padding(.horizontal, 22).frame(height: 35)
+        .foregroundStyle(.secondary).font(.system(size: 11.5))
     }
 }

@@ -23,7 +23,7 @@ private func runScript(_ code: String, count: Int) async throws -> [FeedEvent] {
 @Test @MainActor func partialAndMultipleFrames() async throws {
     let events = try await runScript(#"""
     import sys, time, json
-    assert "--json" in sys.argv and "--watch" in sys.argv
+    assert {"--json", "--watch", "--adaptive"} <= set(sys.argv)
     def data(i):
         return json.dumps({"timestamp":i, "omlx":{"ok":True}, "engines":[]})
     s = data(1)

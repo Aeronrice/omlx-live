@@ -3,6 +3,7 @@ import Foundation
 // Only consume metrics from the CLI. Request IDs, raw errors and paths are never persisted.
 package struct Snapshot: Decodable, Sendable {
     package let timestamp: Double
+    package let pollInterval: Int?
     package let omlx: Server
     package let engines: [Engine]
 
@@ -16,7 +17,7 @@ package struct Snapshot: Decodable, Sendable {
         return try decoder.decode(Self.self, from: data)
     }
 
-    package struct Server: Decodable, Sendable {
+    package struct Server: Decodable, Sendable, Equatable {
         package let ok: Bool
         package let loadedModels: [String]?
         private let error: String?

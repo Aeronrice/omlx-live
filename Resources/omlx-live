@@ -1321,6 +1321,25 @@ def build_json(engines: list[dict], omlx_info: dict, now: float) -> dict:
     }
 
 
+def poll_interval(engines, info, interval):
+    """Keep the selected cadence through loading, queued work and the last live window."""
+    if any(m.get("is_loading") for m in info["loaded"]):
+        return interval
+    if not engines:
+        if not info["ok"]:
+            return max(interval, 5)
+        return interval if info["loaded"] else max(interval, 3)
+    for engine in engines:
+        snap = engine.get("snap", {})
+        sched = snap.get("scheduler", {})
+        window = snap.get("window") or {}
+        if (engine.get("error") or not snap.get("ready") or snap.get("active_requests")
+                or any(sched.get(k) for k in ("active", "decoding", "prefilling", "queued", "waiting_resources"))
+                or window.get("decode_tokens") or window.get("prefill_tokens")):
+            return interval
+    return max(interval, 2)
+
+
 def main() -> int:
     global COLOR, NO_COLOR
 
@@ -1335,6 +1354,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="打印一次快照后退出")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出（配合 --watch 每行一条）")
     parser.add_argument("--watch", action="store_true", help="强制持续刷新（即使非终端）")
+    parser.add_argument("--adaptive", action="store_true", help="在 --watch --json 模式下按空闲状态降低采样频率")
     parser.add_argument("--plain", action="store_true", help="不输出颜色/清屏控制符")
     parser.add_argument("--no-color", action="store_true", help="禁用颜色")
     args = parser.parse_args()
@@ -1361,6 +1381,8 @@ def main() -> int:
     stop = {"flag": False}
 
     def _stop(signum, frame):
+        if json_live and args.adaptive:
+            raise SystemExit(0)  # Interrupt even the longest offline sleep.
         stop["flag"] = True
 
     signal.signal(signal.SIGINT, _stop)
@@ -1370,18 +1392,22 @@ def main() -> int:
         sys.stdout.write("\033[?25l")  # 隐藏光标
         sys.stdout.flush()
     try:
-        first = True
+        delay = 0
         while True:
-            if not first:
-                time.sleep(interval)
+            if delay:
+                time.sleep(delay)
                 if stop["flag"]:
                     break
-            first = False
+            delay = interval
             engines, omlx_info = collect(base_url, key, model_settings, trackers, window_s, discovery, live)
             now = time.time()
 
             if args.json:
-                print(json.dumps(build_json(engines, omlx_info, now), ensure_ascii=False))
+                payload = build_json(engines, omlx_info, now)
+                if json_live and args.adaptive:
+                    delay = poll_interval(engines, omlx_info, interval)
+                    payload["poll_interval"] = delay
+                print(json.dumps(payload, ensure_ascii=False))
                 sys.stdout.flush()
                 if not json_live:
                     break

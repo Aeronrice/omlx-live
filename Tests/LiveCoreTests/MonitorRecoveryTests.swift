@@ -38,6 +38,30 @@ private func withMonitor(_ check: (Monitor) throws -> Void) throws {
 }
 
 @MainActor
+@Test func standbyOnlyRefreshesClockUntilContentChanges() throws {
+    try withMonitor { monitor in
+        var updates = 0
+        monitor.updateBar = { updates += 1 }
+        monitor.handle(.frame(try poll(1, [native])))
+        for tick in [2, 5, 8] {
+            let idle = try Snapshot.read(Data("""
+                {"timestamp":\(tick),"poll_interval":3.0,"omlx":{"ok":true,"loaded_models":[]},"engines":[]}
+                """.utf8))
+            monitor.handle(.frame(idle))
+        }
+        #expect(monitor.lastUpdate == Date(timeIntervalSince1970: 8))
+        #expect(monitor.effectiveInterval == 3 && monitor.interval == 1)
+        #expect(updates == 2 && monitor.lastGrades.byTier == ["A": 1])
+        monitor.handle(.frame(try poll(11, [], online: false, loaded: [])))
+        #expect(monitor.badge == "离线" && updates == 3)
+        monitor.handle(.frame(try poll(16, [native])))
+        #expect(monitor.effectiveInterval == 1 && monitor.barDecode == "42 t/s")
+        monitor.togglePause()
+        #expect(monitor.lastUpdate == nil && monitor.paused)
+    }
+}
+
+@MainActor
 @Test func pinSurvivesOfflineAndPartialFramesWithoutGradingAnotherModel() throws {
     try withMonitor { monitor in
         let first = try poll(1, [native, other])

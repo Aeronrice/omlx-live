@@ -587,5 +587,63 @@ class LocalOnlyTests(unittest.TestCase):
         self.assertNotIn("synthetic-phrase", json.dumps(snap))
 
 
+class AdaptivePollingTests(unittest.TestCase):
+    def test_json_stream_opts_in_without_changing_fixed_cli_or_single_snapshot(self):
+        main = cli["main"]
+        for options, expected in (([], [1, 1, 1]), (["--adaptive"], [3, 5, 1]),
+                                  (["--adaptive", "--once"], [])):
+            frames = iter([{"ok": True, "loaded": []}, {"ok": False, "loaded": []},
+                           {"ok": True, "loaded": [{"is_loading": True}]}])
+            delays = []
+
+            def wait(seconds):
+                delays.append(seconds)
+                if len(delays) == 3:
+                    raise StopIteration
+
+            with self.subTest(options=options), patch.dict(main.__globals__,
+                    read_omlx_config=lambda: ("", None), read_model_settings=dict,
+                    collect=lambda *_: ([], next(frames))), patch("signal.signal"), \
+                    patch("time.sleep", wait), patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    patch("sys.argv", ["omlx-live", "--watch", "--json", *options]):
+                if expected:
+                    with self.assertRaises(StopIteration):
+                        main()
+                else:
+                    self.assertEqual(main(), 0)
+                self.assertEqual(delays, expected)
+                payloads = [json.loads(line) for line in out.getvalue().splitlines()]
+                if options == ["--adaptive"]:
+                    self.assertEqual([p["poll_interval"] for p in payloads], expected)
+                else:
+                    self.assertEqual(len(payloads), len(expected) or 1)
+                    self.assertTrue(all("poll_interval" not in p for p in payloads))
+
+    def test_idle_backoff_and_user_preference(self):
+        poll = cli["poll_interval"]
+        online = {"ok": True, "loaded": []}
+        self.assertEqual(poll([], online, 1), 3)
+        self.assertEqual(poll([], {"ok": False, "loaded": []}, 1), 5)
+        online["loaded"] = [{"is_loading": True}]
+        self.assertEqual(poll([], online, 1), 1)
+        online["loaded"] = [{"loaded": True}]
+        self.assertEqual(poll([], online, 1), 1)
+        idle = [{"snap": {"ready": True}}]
+        self.assertEqual(poll(idle, online, 1), 2)
+        self.assertEqual(poll(idle, online, 3), 3)
+
+    def test_one_busy_engine_keeps_all_models_live(self):
+        poll = cli["poll_interval"]
+        info = {"ok": True, "loaded": [{"loaded": True}, {"loaded": True}]}
+        for activity in ({"ready": False}, {"active_requests": [{}]}, {"window": {"decode_tokens": 1}},
+                         {"window": {"prefill_tokens": 128}}, {"scheduler": {"active": 2}},
+                         {"scheduler": {"decoding": 1}}, {"scheduler": {"queued": 1}},
+                         {"scheduler": {"prefilling": 1}}, {"scheduler": {"waiting_resources": 1}}):
+            with self.subTest(activity=activity):
+                engines = [{"snap": {"ready": True}}, {"snap": {"ready": True, **activity}}]
+                for interval in (1, 2, 3):
+                    self.assertEqual(poll(engines, info, interval), interval)
+
+
 if __name__ == "__main__":
     unittest.main()

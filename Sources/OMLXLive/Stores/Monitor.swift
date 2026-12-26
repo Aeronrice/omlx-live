@@ -5,6 +5,8 @@ import LiveCore
 @Observable @MainActor
 final class Monitor {
     private(set) var frame: Snapshot?
+    private(set) var lastUpdate: Date?
+    var effectiveInterval: Int { frame?.pollInterval ?? interval }
     private(set) var usage: Usage?
     private(set) var history = History()
     private(set) var lastGrades: GradeCounts
@@ -91,6 +93,7 @@ final class Monitor {
         retry?.cancel()
         failure = nil
         frame = nil
+        lastUpdate = nil
         history.interrupt()
         updateBar?()
         readUsage()
@@ -101,6 +104,7 @@ final class Monitor {
         if paused { connect(); return }
         stop()
         frame = nil
+        lastUpdate = nil
         failure = nil
         paused = true
         updateBar?()
@@ -114,6 +118,15 @@ final class Monitor {
     func handle(_ event: FeedEvent) {
         switch event {
         case .frame(let snapshot):
+            lastUpdate = Date(timeIntervalSince1970: snapshot.timestamp)
+            if Date() > nextUsageCheck { readUsage() }
+            // Repeated empty frames only advance the footer clock. Offline
+            // history still expires normally while a pinned model is missing.
+            if snapshot.engines.isEmpty, let frame, frame.engines.isEmpty,
+               frame.omlx == snapshot.omlx, frame.pollInterval == snapshot.pollInterval {
+                if !history.series.isEmpty { history.record(snapshot) }
+                return
+            }
             retry?.cancel()
             retry = nil
             failure = nil
@@ -128,9 +141,9 @@ final class Monitor {
             } else if let engine, snapshot.omlx.ok {
                 gradeRun.observe(engine)
             }
-            if Date() > nextUsageCheck { readUsage() }
         case .failed(let message):
             frame = nil
+            lastUpdate = nil
             history.interrupt()
             failure = message
             retry?.cancel()
