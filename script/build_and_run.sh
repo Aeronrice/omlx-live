@@ -5,7 +5,7 @@ ROOT="$PWD"
 MODE="${1:-run}"
 NAME="OMLXLive"
 IDENTIFIER="io.github.aeronrice.omlx-live"
-VERSION="1.1.2"
+VERSION="1.1.3"
 CONFIGURATION=debug
 OUTPUT="$ROOT/dist"
 case "$MODE" in
@@ -60,7 +60,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleExecutable</key><string>$NAME</string>
     <key>CFBundleIdentifier</key><string>$IDENTIFIER</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleVersion</key><string>5</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>

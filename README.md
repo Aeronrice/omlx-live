@@ -12,9 +12,9 @@
 
 ## 开始使用
 
-需要 **Apple 芯片 Mac、macOS 14 或更高版本、Python 3.9+** 和正在本机运行的 oMLX。应用不包含模型或推理服务。1.1.2 支持原生 oMLX Runtime 和由 oMLX 启动的 Splash 引擎。
+需要 **Apple 芯片 Mac、macOS 14 或更高版本、Python 3.9+** 和正在本机运行的 oMLX。应用不包含模型或推理服务。1.1.3 支持原生 oMLX Runtime 和由 oMLX 启动的 Splash 引擎。
 
-1. 从 [v1.1.2](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.2) 下载 [macOS 安装包](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.2/oMLX-Live-v1.1.2-macOS-arm64.zip) 和 [SHA256SUMS.txt](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.2/SHA256SUMS.txt)，放在同一文件夹。
+1. 从 [v1.1.3](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.3) 下载 [macOS 安装包](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.3/oMLX-Live-v1.1.3-macOS-arm64.zip) 和 [SHA256SUMS.txt](https://github.com/Aeronrice/omlx-live/releases/download/v1.1.3/SHA256SUMS.txt)，放在同一文件夹。
 2. 在该文件夹运行 `shasum -a 256 -c SHA256SUMS.txt`，确认结果为 `OK`，再解压并将应用移到「应用程序」。
 3. 启动 oMLX Live。在 oMLX 加载模型并发出请求后，菜单栏只显示解码速度。模型卸载后，点击「待机」查看上一轮的等级分布和累计用量。
 
@@ -33,6 +33,7 @@
 | `离线` | 无法连接本机 oMLX 服务，监控会继续重试 |
 
 - **点击菜单栏**打开小面板，右键可暂停、重连或退出。齿轮菜单支持选择 1、2、3 秒刷新间隔。
+- **刷新间隔**会随运行状态调整。检测到加载、排队或推理后，App 按所选间隔刷新。模型空闲、无模型待机和服务离线时，采样间隔分别至少为 2、3、5 秒。窗口底部显示实际间隔。CLI 仍按固定间隔运行，可用 `--watch --json --adaptive` 启用相同策略。
 - **待机点阵图**显示上一次从加载到卸载期间所选引擎的等级触发次数。首次有效评级、等级切换和空闲后再次评级各计一次。连续相同等级只计一次。每行右侧标有准确次数，数量较大时点的刻度会自动调整。没有有效评级的轮次会保留上一次记录。
 - **原生 oMLX Runtime** 按模型汇总进行中请求的 Decode 和 Prefill 速度。点击卡片切换 60 秒趋势。会话均速和缓存命中率来自本次服务启动后该模型已完成的请求，约每 5 秒更新，不参与实时评级。两次刷新之间完成的短请求可能只反映在会话统计中。
 - **Splash** 使用引擎的 5 秒采样窗口，可切换 Decode、Prefill 和 Draft 三张卡片。窗口样本不足时 Decode 和 Draft 卡片会标明「累计」。
@@ -54,13 +55,13 @@
 ```sh
 git clone https://github.com/Aeronrice/omlx-live.git
 cd omlx-live
-git switch --detach v1.1.2
+git switch --detach v1.1.3
 python3 -I -B Tests/test_collector.py
 swift test
 ./script/build_and_run.sh --verify
 ```
 
-构建脚本会启动 `dist/oMLX Live.app`。仅打包时运行 `./script/build_and_run.sh --package`，签名并校验后的 ZIP 与校验文件位于 `outputs/v1.1.2/`。
+构建脚本会启动 `dist/oMLX Live.app`。仅打包时运行 `./script/build_and_run.sh --package`，签名并校验后的 ZIP 与校验文件位于 `outputs/v1.1.3/`。
 
 ### 终端模式
 

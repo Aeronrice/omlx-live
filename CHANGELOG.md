@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.3](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.3) (2026-12-26)
+
+### Changed
+
+- Reuse discovery results for healthy Splash engines. Verify the same user's process start time and local listener before reusing its in-memory key. Rediscover changed processes and back off on repeated failures.
+- Create the menu panel on demand and release its SwiftUI content on close. Keep the selected metric, and skip measuring unchanged menu titles.
+- Keep the selected refresh rate during loading, queued work and inference. Slow down idle polling and update the window clock independently of unchanged standby content. The CLI retains its fixed interval unless adaptive JSON streaming is requested.
+
+[Compare changes since 1.1.2](https://github.com/Aeronrice/omlx-live/compare/v1.1.2...v1.1.3)
+
 ## [1.1.2](https://github.com/Aeronrice/omlx-live/releases/tag/v1.1.2) (2026-12-26)
 
 ### Fixed
