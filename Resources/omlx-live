@@ -39,15 +39,19 @@ NO_COLOR = False
 COLOR = sys.stdout.isatty()
 
 # --------------------------------------------------------------------------- #
-# 实时等级（按当前实时参数打分：越高越好，低则降档）
-#   S+ >= 88 | S >= 74 | A >= 58 | B >= 40 | C < 40
-#   权重: Draft 接受/AL 20% · Decode TPS 35% · Prefill TPS 35% · TTFT 10%
+# 实时等级：与 SwiftUI 明细和待机点阵共用同一份规则。
 # --------------------------------------------------------------------------- #
 
 LIVE_TIER_COLORS = {"S+": "35;1", "S": "32;1", "A": "36", "B": "33", "C": "31", "—": "2"}
-LIVE_TIER_THRESHOLDS = (("S+", 88.0), ("S", 74.0), ("A", 58.0), ("B", 40.0), ("C", 0.0))
-
-LIVE_GRADE_WEIGHTS = {"draft": 0.20, "decode": 0.35, "prefill": 0.35, "ttft": 0.10}
+rules_path = Path(__file__).resolve().with_name("GradeRules.json")
+if not rules_path.is_file():
+    rules_path = rules_path.parents[1] / "Sources/LiveCore/GradeRules.json"
+RULES = json.loads(rules_path.read_text(encoding="utf-8"))
+LIVE_TIER_THRESHOLDS = [(t["name"], t["minimum"]) for t in RULES["tiers"]]
+LIVE_GRADE_WEIGHTS = {
+    runtime: {c["name"].lower(): c["weight"] for c in RULES[runtime]}
+    for runtime in ("omlx", "splash")
+}
 
 # 分段线性打分表：x 为实测值，y 为 0~100 分
 ACCEPT_POINTS = [(0, 0), (10, 8), (20, 22), (30, 42), (40, 65), (50, 86), (60, 100)]
@@ -127,7 +131,7 @@ def compute_live_grade(snap: dict | None) -> dict | None:
 
     # 3) Prefill 是间歇性的，历史累计值不能代表本轮预填充。
     prefill_tps = None
-    if (win.get("prefill_tokens") or 0) >= 128 and win.get("prefill_tps") is not None:
+    if (win.get("prefill_tokens") or 0) >= RULES["prefillMinimum"] and win.get("prefill_tps") is not None:
         prefill_tps = win["prefill_tps"]
         used_window = True
 
@@ -157,13 +161,14 @@ def compute_live_grade(snap: dict | None) -> dict | None:
             "summary": "等待有效采样",
         }
 
-    avail = [(LIVE_GRADE_WEIGHTS[k], v) for k, v in comps.items() if k in LIVE_GRADE_WEIGHTS]
+    weights = LIVE_GRADE_WEIGHTS["omlx" if native else "splash"]
+    avail = [(weights[k], v) for k, v in comps.items() if k in weights]
     weight_sum = sum(w for w, _ in avail)
-    score = sum(w * v for w, v in avail) / weight_sum if weight_sum else 0.0
+    score = round(sum(w * v for w, v in avail) / weight_sum, 1)
     tier = _live_tier(score)
     return {
         "tier": tier,
-        "score": round(score, 1),
+        "score": score,
         "components": {k: round(v, 1) for k, v in comps.items()},
         "basis": "实时" if native else ("窗口" if used_window else "累计"),
         "inputs": {
@@ -1155,8 +1160,8 @@ def main() -> int:
     )
     parser.add_argument("-i", "--interval", type=float, default=1.0,
                         help="刷新间隔秒数（默认 1.0）")
-    parser.add_argument("-w", "--window", type=float, default=5.0,
-                        help="滑动窗口秒数，用于计算窗口接受率/TPS（默认 5）")
+    parser.add_argument("-w", "--window", type=float, default=RULES["windowSeconds"],
+                        help="滑动窗口秒数，用于计算窗口接受率/TPS（默认 %(default)s）")
     parser.add_argument("--once", action="store_true", help="打印一次快照后退出")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出（配合 --watch 每行一条）")
     parser.add_argument("--watch", action="store_true", help="强制持续刷新（即使非终端）")

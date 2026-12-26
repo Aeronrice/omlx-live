@@ -3,6 +3,15 @@ import Testing
 import LiveCore
 @testable import OMLXLive
 
+@Test func sharedGradingRulesMatchTheDisplayedScale() {
+    let rules = GradeRules.shared
+    #expect(rules.thresholdLabel == "S+ ≥ 88    S ≥ 74    A ≥ 58    B ≥ 40    C < 40")
+    #expect(GradeCounts.tiers == ["S+", "S", "A", "B", "C"])
+    #expect(rules.omlx.map(\.weight) == [50, 50])
+    #expect(rules.splash.map(\.weight) == [20, 35, 35, 10])
+    #expect(rules.windowSeconds == 5 && rules.prefillMinimum == 128)
+}
+
 private func gradeFrame(_ tier: String? = nil, active: Bool = true, tokens: Int = 100,
                         online: Bool = true, loaded: Bool = false) throws -> Snapshot {
     let engine = tier.map { tier in

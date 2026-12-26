@@ -1,0 +1,21 @@
+{
+  "tiers": [
+    {"name": "S+", "minimum": 88},
+    {"name": "S",  "minimum": 74},
+    {"name": "A",  "minimum": 58},
+    {"name": "B",  "minimum": 40},
+    {"name": "C",  "minimum": 0}
+  ],
+  "splash": [
+    {"name": "Draft", "weight": 20},
+    {"name": "Decode", "weight": 35},
+    {"name": "Prefill", "weight": 35},
+    {"name": "TTFT", "weight": 10}
+  ],
+  "omlx": [
+    {"name": "Decode", "weight": 50},
+    {"name": "Prefill", "weight": 50}
+  ],
+  "prefillMinimum": 128,
+  "windowSeconds": 5
+}

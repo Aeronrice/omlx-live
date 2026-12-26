@@ -49,7 +49,7 @@ install -m 755 "$BUILD/$NAME" "$BINARY"
 if [[ "$CONFIGURATION" == release ]]; then
     /usr/bin/strip -S -x "$BINARY"
 fi
-install -m 644 LICENSE Resources/AppIcon.icns Resources/omlx-live "$CONTENTS/Resources/"
+install -m 644 LICENSE Resources/AppIcon.icns Resources/omlx-live Sources/LiveCore/GradeRules.json "$CONTENTS/Resources/"
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

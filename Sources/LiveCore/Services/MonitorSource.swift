@@ -40,7 +40,7 @@ package final class MonitorSource {
         let process = Process()
         let output = Pipe()
         process.executableURL = python
-        process.arguments = ["-I", "-B", "-u", script.path, "--watch", "--json", "-i", String(interval), "-w", "5"]
+        process.arguments = ["-I", "-B", "-u", script.path, "--watch", "--json", "-i", String(interval)]
         process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory(),
                                "LANG": "en_US.UTF-8", "NO_PROXY": "localhost,127.0.0.1,::1"]
         process.standardInput = FileHandle.nullDevice

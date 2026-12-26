@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "OMLXLive", targets: ["OMLXLive"])],
     targets: [
-        .target(name: "LiveCore"),
+        .target(name: "LiveCore", resources: [.embedInCode("GradeRules.json")]),
         .executableTarget(name: "OMLXLive", dependencies: ["LiveCore"]),
         .testTarget(name: "LiveCoreTests", dependencies: ["LiveCore", "OMLXLive"])
     ]

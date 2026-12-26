@@ -15,6 +15,7 @@ FILES = {
     "Contents/Info.plist",
     "Contents/MacOS/OMLXLive",
     "Contents/Resources/AppIcon.icns",
+    "Contents/Resources/GradeRules.json",
     "Contents/Resources/omlx-live",
     "Contents/Resources/LICENSE",
     "Contents/_CodeSignature/CodeResources",

@@ -1,6 +1,31 @@
+import Foundation
+
+/// SwiftPM embeds the same immutable rules that ship beside the Python collector.
+package struct GradeRules: Decodable, Sendable {
+    package struct Tier: Decodable, Sendable {
+        package let name: String
+        package let minimum: Int
+    }
+    package struct Component: Decodable, Sendable {
+        package let name: String
+        package let weight: Int
+    }
+    package let tiers: [Tier]
+    package let splash, omlx: [Component]
+    package let prefillMinimum, windowSeconds: Int
+    package static let shared = try! JSONDecoder().decode(Self.self, from: Data(PackageResources.GradeRules_json))
+
+    package var thresholdLabel: String {
+        tiers.enumerated().map { index, tier in
+            if tier.minimum == 0, index > 0 { return "\(tier.name) < \(tiers[index - 1].minimum)" }
+            return "\(tier.name) ≥ \(tier.minimum)"
+        }.joined(separator: "    ")
+    }
+}
+
 /// Only the five counts survive a completed run. The order also defines the chart rows.
 package struct GradeCounts: Equatable, Sendable {
-    package static let tiers = ["S+", "S", "A", "B", "C"]
+    package static let tiers = GradeRules.shared.tiers.map(\.name)
     package private(set) var byTier: [String: Int]
 
     package init(_ values: [String: Int] = [:]) {

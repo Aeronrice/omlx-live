@@ -225,6 +225,16 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(self.frame()[0]["runtime"], "splash")
         self.assertEqual([u.path for u in self.urls], ["/v1/models/status"])
 
+    def test_tier_uses_displayed_score_at_rounding_boundaries(self):
+        for speed, score, tier in [(159.9, 88.0, "S+"), (159.8, 87.9, "S"), (124.9, 74.0, "S"),
+                                   (94.5, 58.0, "A"), (64.94, 40.0, "B")]:
+            with self.subTest(speed=speed):
+                self.live["generating"][0]["tokens_per_second"] = speed
+                grade = self.frame()[0]["live_grade"]
+                self.assertEqual((grade["score"], grade["tier"]), (score, tier))
+                self.assertIn(f"[{tier}]", self.screen)
+                self.assertIn(f"{score:.1f} 分", self.screen)
+
 
 class LocalOnlyTests(unittest.TestCase):
     def test_config(self):
